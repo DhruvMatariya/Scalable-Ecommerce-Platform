@@ -25,6 +25,42 @@
 
 [Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
 
+## Authentication and authorization
+
+The API uses Argon2id password hashes, Passport JWT bearer tokens, PostgreSQL-backed
+sessions and refresh tokens, and database-derived role and permission checks.
+Copy the required authentication variable names from `.env.example` into `.env`.
+`JWT_SECRET` must contain at least 32 random bytes; for example, generate one with
+`openssl rand -base64 32`. Do not commit it.
+
+`POST /api/v1/auth/register` creates a pending CUSTOMER account. In non-production
+mode, the response includes a development verification URL. The client reads the
+token from that URL and sends it in the body to `POST /api/v1/auth/verify-email`.
+Registration remains unavailable in production until an email delivery provider
+is selected and registered with the email delivery abstraction. No provider or
+provider-specific credentials are assumed here. Once selected, document that
+provider adapter's required host/endpoint, credentials, sender identity, and any
+provider-specific options; no email-provider variables are declared prematurely.
+
+After verification, call `POST /api/v1/auth/login` with the email and password.
+The response contains a short-lived access token and a refresh token. Send the
+access token as `Authorization: Bearer <accessToken>` to `GET /api/v1/auth/me`,
+`GET /api/v1/auth/sessions`, `POST /api/v1/auth/logout`, and
+`POST /api/v1/auth/logout-all`. Rotate a refresh token at
+`POST /api/v1/auth/refresh`; each refresh token can be consumed once. Reuse revokes
+the full session family.
+
+Arcjet's baseline and route-specific authentication rules remain in `DRY_RUN`.
+On local development requests, `ARCJET_ENV=development` lets Arcjet evaluate
+loopback IPs; production deployments should rely on the real client IP supplied
+by their trusted ingress configuration.
+
+The additive email-verification migration is in
+`prisma/migrations/20261210120000_add_email_verification_tokens/` and has not
+been applied. Review it, then apply migrations with `npx prisma migrate deploy`.
+Registration also requires the existing RBAC seed to have created the CUSTOMER
+role; the idempotent seed command is `npm run prisma:seed`.
+
 ## Project setup
 
 ```bash

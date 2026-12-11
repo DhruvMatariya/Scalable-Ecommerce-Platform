@@ -20,6 +20,7 @@
     "prisma:seed": "prisma db seed",
     "test": "vitest run",
     "test:auth-postgres": "node ./scripts/test-auth-postgres.mjs",
+    "test:vendor-postgres": "node ./scripts/test-vendor-postgres.mjs",
     "test:watch": "vitest",
     "test:cov": "vitest run --coverage",
     "test:debug": "vitest --inspect-brk --no-file-parallelism",

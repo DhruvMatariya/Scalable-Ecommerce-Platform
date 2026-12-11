@@ -1,6 +1,7 @@
 generator client {
-  provider = "prisma-client"
-  output   = "../src/generated/prisma"
+  provider        = "prisma-client"
+  output          = "../src/generated/prisma"
+  previewFeatures = ["partialIndexes"]
 }
 
 datasource db {
@@ -20,6 +21,38 @@ enum AddressType {
   OTHER
 }
 
+enum VendorApplicationStatus {
+  SUBMITTED
+  APPROVED
+  REJECTED
+  WITHDRAWN
+}
+
+enum VendorStatus {
+  ACTIVE
+  SUSPENDED
+  CLOSED
+}
+
+enum VendorMembershipRole {
+  OWNER
+  MANAGER
+  STAFF
+}
+
+enum VendorMembershipStatus {
+  ACTIVE
+  SUSPENDED
+  REMOVED
+}
+
+enum StoreStatus {
+  DRAFT
+  ACTIVE
+  SUSPENDED
+  CLOSED
+}
+
 model User {
   id           String @id @default(uuid()) @db.Uuid
   email        String @unique @db.VarChar(320)
@@ -34,10 +67,14 @@ model User {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  roles                   UserRole[]
-  sessions                Session[]
-  addresses               Address[]
-  emailVerificationTokens EmailVerificationToken[]
+  roles                      UserRole[]
+  sessions                   Session[]
+  addresses                  Address[]
+  emailVerificationTokens    EmailVerificationToken[]
+  vendorApplications         VendorApplication[]      @relation("VendorApplicationApplicant")
+  reviewedVendorApplications VendorApplication[]      @relation("VendorApplicationReviewer")
+  vendorMemberships          VendorMembership[]
+  createdVendorMemberships   VendorMembership[]       @relation("VendorMembershipCreator")
 
   @@index([status])
 }
@@ -168,4 +205,106 @@ model Address {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
+}
+
+model VendorApplication {
+  id              String                  @id @default(uuid()) @db.Uuid
+  applicantUserId String                  @db.Uuid
+  status          VendorApplicationStatus @default(SUBMITTED)
+
+  businessName       String  @db.VarChar(200)
+  displayName        String? @db.VarChar(160)
+  businessType       String  @db.VarChar(80)
+  registrationNumber String? @db.VarChar(100)
+  contactEmail       String  @db.VarChar(320)
+  contactPhone       String  @db.VarChar(32)
+  websiteUrl         String? @db.VarChar(2048)
+  addressLine1       String  @db.VarChar(255)
+  addressLine2       String? @db.VarChar(255)
+  city               String  @db.VarChar(100)
+  region             String  @db.VarChar(100)
+  postalCode         String  @db.VarChar(20)
+  countryCode        String  @db.Char(2)
+
+  submittedAt      DateTime  @default(now())
+  decisionByUserId String?   @db.Uuid
+  decisionAt       DateTime?
+  rejectionReason  String?   @db.VarChar(2000)
+  withdrawnAt      DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  applicant  User    @relation("VendorApplicationApplicant", fields: [applicantUserId], references: [id], onDelete: Restrict)
+  decisionBy User?   @relation("VendorApplicationReviewer", fields: [decisionByUserId], references: [id], onDelete: Restrict)
+  vendor     Vendor?
+
+  @@unique([applicantUserId], where: raw("\"status\" = 'SUBMITTED'"), map: "VendorApplication_one_pending_per_applicant_key")
+  @@index([applicantUserId, createdAt])
+  @@index([status, createdAt])
+}
+
+model Vendor {
+  id                         String       @id @default(uuid()) @db.Uuid
+  sourceApplicationId        String       @unique @db.Uuid
+  status                     VendorStatus @default(ACTIVE)
+  membershipInvariantVersion Int          @default(0)
+
+  businessName       String  @db.VarChar(200)
+  displayName        String? @db.VarChar(160)
+  businessType       String  @db.VarChar(80)
+  registrationNumber String? @db.VarChar(100)
+  contactEmail       String  @db.VarChar(320)
+  contactPhone       String  @db.VarChar(32)
+  websiteUrl         String? @db.VarChar(2048)
+  addressLine1       String  @db.VarChar(255)
+  addressLine2       String? @db.VarChar(255)
+  city               String  @db.VarChar(100)
+  region             String  @db.VarChar(100)
+  postalCode         String  @db.VarChar(20)
+  countryCode        String  @db.Char(2)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  sourceApplication VendorApplication  @relation(fields: [sourceApplicationId], references: [id], onDelete: Restrict)
+  memberships       VendorMembership[]
+  store             Store?
+
+  @@index([status])
+}
+
+model VendorMembership {
+  id              String                 @id @default(uuid()) @db.Uuid
+  vendorId        String                 @db.Uuid
+  userId          String                 @db.Uuid
+  createdByUserId String?                @db.Uuid
+  role            VendorMembershipRole
+  status          VendorMembershipStatus @default(ACTIVE)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  vendor    Vendor @relation(fields: [vendorId], references: [id], onDelete: Restrict)
+  user      User   @relation(fields: [userId], references: [id], onDelete: Restrict)
+  createdBy User?  @relation("VendorMembershipCreator", fields: [createdByUserId], references: [id], onDelete: Restrict)
+
+  @@unique([vendorId, userId])
+  @@index([userId, status])
+  @@index([vendorId, status])
+  @@index([createdByUserId])
+}
+
+model Store {
+  id       String      @id @default(uuid()) @db.Uuid
+  vendorId String      @unique @db.Uuid
+  name     String      @db.VarChar(160)
+  slug     String      @unique @db.VarChar(100)
+  status   StoreStatus @default(DRAFT)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  vendor Vendor @relation(fields: [vendorId], references: [id], onDelete: Restrict)
+
+  @@index([status])
 }

@@ -163,3 +163,158 @@ If further PostgreSQL verification is needed, obtain a fresh direct connection s
 ## Open questions
 
 - The existing standalone TypeScript check still has test-only typing errors noted in the preceding memory entry.
+
+---
+
+# Memory — Vendor PostgreSQL Preflight Correction
+
+Last updated: 2026-12-11
+
+## What was built
+
+Updated `scripts/test-vendor-postgres.mjs` to treat only the exact provider-managed schema `ppg` owned by `postgres` as approved. Schema ownership is read from PostgreSQL catalogs; any other unexpected non-system schema, including ppg-like prefixes or `ppg` with a different or unverifiable owner, remains rejected. The preflight still checks public application objects and harness-prefixed schemas. Added `scripts/vendor-postgres-preflight.mjs` for shared policy and role-diagnostic helpers, plus `scripts/vendor-postgres-preflight.spec.ts` with three focused tests.
+
+## Decisions made
+
+- `session_user` (login role) and `current_user` (effective role) are inspected and reported separately, along with the URL username for diagnostics. Equality is not treated as proof of database resource identity.
+- The pinned URL fingerprint gate remains unchanged, and independent Prisma Console resource verification remains part of the intended target verification process. Resource identity is not inferred from host, username, or database path.
+- The public-object and harness-schema safety checks remain unchanged.
+
+## Problems solved
+
+- The prior broad schema check classified the provider-managed `ppg` schema as an application schema and the URL-username versus `current_user` comparison incorrectly produced `URL_USER_MISMATCH` for valid role differences.
+
+## Current state
+
+`npm run lint`, Node syntax checks for the runner and helper, `git diff --check`, and the focused preflight suite pass (3/3). No database connection or migration was executed, and the 18 PostgreSQL tests were not run. No credentials, URLs, hostnames, or connection strings were stored in this entry.
+
+## Next session starts with
+
+Review the complete pending changes and, only when explicitly requested, proceed with the separately controlled Vendor PostgreSQL test run after confirming the approved disposable target through its independent verification steps.
+
+## Open questions
+
+None.
+
+---
+
+# Memory — Vendor Cleanup TOAST Dependency Fix
+
+Last updated: 2026-12-11
+
+## What was built
+
+Corrected `assertNoExternalDependencies` in `scripts/test-vendor-postgres.mjs` to identify an internal TOAST dependency only when PostgreSQL catalogs verify its `pg_class` object, internal dependency type, `pg_toast` namespace, parent relation, and parent relation schema OID. All other external dependencies remain blocking. Owner and exact run-marker checks remain in the cleanup path, and all explicit table/function/type/schema drops continue to use `RESTRICT`. Added a cleanup-only command path pinned to the one recorded temporary schema, with the existing reviewed URL fingerprint gate, and focused tests in `scripts/vendor-postgres-preflight.spec.ts`.
+
+## Decisions made
+
+- Do not alter owner, run-marker, object, or dependency safeguards beyond excluding verified internally owned TOAST dependencies.
+- Cleanup-only mode does not run migrations or integrity tests and can address only the recorded temporary schema.
+- No operation targets `ppg` or `public`; no `CASCADE` is used.
+
+## Current state
+
+Focused tests pass (6/6), lint, Node syntax checks, and `git diff --check` pass. Cleanup was not completed: the sandboxed runner attempt failed before connecting due DNS resolution, and the escalated attempt was not executed because automatic approval review hit a usage limit. No database modifications have been made by these attempts. Development migrations and the 18 integrity tests were not run. Do not report the temporary schema as removed; confirm its status and `ppg` after database access is available.
+
+## Next session starts with
+
+After the approval/network limit is resolved, rerun the explicitly authorized `npm run test:vendor-postgres -- --cleanup-only` path. It validates the pinned target, exact schema name, current-role owner, marker, and dependencies, then uses the existing RESTRICT-only drops. Verify the temporary schema is absent and `ppg` remains intact.
+
+## Open questions
+
+- Cleanup verification remains pending because the required database connection was blocked before execution.
+
+---
+
+# Memory — Vendor/Store Development Migration Preflight
+
+Last updated: 2026-12-11
+
+## What was built
+
+Updated `IMPLEMENTATION_STATUS.md`, `ENGINEERING_JOURNAL.md`, `ARCHITECTURE.md`, and `DECISIONS.md` with the verified development migration preflight and deployment outcome. No migration SQL or Prisma schema was modified. The user reported that the disposable Vendor PostgreSQL cleanup subsequently succeeded with the RESTRICT-only completion message.
+
+## Decisions made
+
+- Prisma Console metadata identified the intended target as the ready `commercescale` database in the `commercescale` project, distinct from disposable test resources. `prisma.config.ts` selects `DIRECT_URL` for CLI operations; the disposable harness uses `.env.test.local`.
+- Console ledger and catalog inspection found only the initial auth migration applied and the Vendor/Store tables absent; the two requested migrations are unapplied.
+- The migrations were reviewed as additive: new tables/constraints/triggers followed by fields and guard trigger changes on those new tables. No destructive table or data operations were found.
+- No retained automated backups were listed. PITR was available for 12 hours but its newest point lagged current time by about 10 minutes.
+
+## Current state
+
+`npx prisma migrate status` loaded the configured Prisma file but failed with a schema-engine error. No `migrate deploy` was run, so no development schema change occurred. Prisma Client generation, build, lint, unit tests, and post-deploy object verification were not run. `git diff --check` passed for documentation updates. The user explicitly said not to access the disposable test database; metadata/SQL reads were scoped to the development resource.
+
+## Next session starts with
+
+Resolve why local Prisma CLI migration status fails, verify it against the CommerceScale development resource, and obtain an adequate current recovery point. Only then resume the explicitly requested migration deployment.
+
+## Open questions
+
+- The local CLI migration status and direct-connection reachability remain unverified due the schema-engine failure.
+
+---
+
+# Memory — Prisma CLI Schema-Engine Diagnosis
+
+Last updated: 2026-12-11
+
+## What was built
+
+No code or database changes. Performed read-only diagnostics for `prisma migrate status` and compared local migrations with the CommerceScale development resource ledger.
+
+## Decisions made
+
+- `prisma.config.ts` resolves `DIRECT_URL`; presence and equality with the `.env` value were verified without displaying it. Its hash differs from the pinned disposable Vendor-test URL.
+- The local CLI schema-engine binary is x86_64, matches the x86_64 Node/host architecture, reports the same engine hash as Prisma CLI 7.10.1, and requires macOS 10.15 or later. Host macOS is 12.7.6. Generated Prisma Client metadata and `@prisma/client` are 7.10.1.
+- The CLI must run in a network-enabled environment for database status checks; no Prisma upgrade or binary replacement is indicated.
+
+## Problems solved
+
+- The sandboxed CLI's generic empty `Schema engine error:` was traced to DNS isolation: the non-network DNS/TLS probe returned `ENOTFOUND`. The same read-only `migrate status` succeeded with network permission; schema-engine logs show successful database version and migration-ledger queries.
+
+## Current state
+
+Local migrations vs development ledger: `20261210053834_init_user_auth` is applied; `20261210120000_add_email_verification_tokens`, `20261211120000_add_vendor_store_domain`, and `20261211130000_harden_vendor_store_integrity` are pending. The network-enabled Prisma status command exits 1 because the database is behind, not because schema-engine execution failed. No migration was applied, no files were modified, and no database writes were performed.
+
+## Next session starts with
+
+Resume only the explicitly authorized deployment workflow after the recovery position is acceptable; run Prisma CLI in the approved network-enabled environment. Do not treat the status exit code 1 for pending migrations as a schema-engine failure.
+
+## Open questions
+
+None for the schema-engine diagnosis; deployment/recovery readiness remains a separate pending task.
+
+---
+
+# Memory — Vendor/Store Development Migration Deployment
+
+Last updated: 2026-12-11
+
+## What was built
+
+Applied the pending migrations to the independently verified CommerceScale development resource using configured Prisma CLI `DIRECT_URL`: `20261210120000_add_email_verification_tokens`, `20261211120000_add_vendor_store_domain`, and `20261211130000_harden_vendor_store_integrity`. Updated `IMPLEMENTATION_STATUS.md`, `ENGINEERING_JOURNAL.md`, `ARCHITECTURE.md`, and `DECISIONS.md` with the verified outcome. No migration SQL or Prisma schema was modified.
+
+## Decisions made
+
+- Console metadata verified the ready `commercescale` database in project `commercescale`, distinct from disposable test databases. `DIRECT_URL` is selected in `prisma.config.ts`; its local value was not displayed and its fingerprint differed from the pinned disposable Vendor-test URL.
+- Before deployment the ledger had only the initial Auth migration. All three pending repository migrations matched that state.
+- No retained automated backups were listed. PITR was available for 12 hours with a current recovery point; Prisma Console can restore a point into a separate new database.
+- The original empty schema-engine error occurred only under sandbox network isolation. The network-enabled CLI connected and completed status/deploy. Prisma binaries were already compatible; no upgrade was needed.
+
+## Problems solved
+
+- Applied all three pending migrations in order. Final `prisma migrate status` exited 0 and reported the database up to date.
+- The first `npm test` attempt had five loopback `EPERM` failures; rerunning with loopback permission passed all 52 tests.
+
+## Current state
+
+`prisma validate`, `prisma generate` (7.10.1), build, lint, and unit tests (52/52) passed. Post-deployment read-only checks confirmed VendorApplication, Vendor, VendorMembership, and Store; validated constraints from both Vendor migrations; all custom triggers were present and enabled; and all four migration-ledger rows had finished timestamps and no rollback timestamps. Disposable DB was not targeted. `git diff --check` passed. No migration SQL or Prisma schema change was made.
+
+## Next session starts with
+
+Proceed with the next Vendor/Store runtime implementation phase; the database persistence layer is now deployed in development.
+
+## Open questions
+
+None for this deployment.

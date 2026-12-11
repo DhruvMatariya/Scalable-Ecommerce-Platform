@@ -26,7 +26,7 @@ This is an ADR-style record of decisions visible in the repository or supplied p
 - **Decision:** Use PostgreSQL through Prisma 7.10.x and `@prisma/adapter-pg`.
 - **Alternatives:** Another relational database/ORM or direct SQL for all persistence.
 - **Trade-offs:** Relational constraints and Prisma's model layer support consistent transactional domain data; schema changes require reviewed migrations and generated-client synchronization.
-- **Current status:** Implemented for current user/auth entities. No Vendor/Store/Order/Payment schema exists.
+- **Current status:** Implemented for current user/auth entities. Vendor/Store models and migrations are in the Prisma schema and applied to development; Order/Payment schema does not exist.
 - **Record type:** Inferred from schema, migrations, and package configuration.
 
 ## ADR-004: Separate runtime pooled connection from CLI direct connection
@@ -95,11 +95,11 @@ This is an ADR-style record of decisions visible in the repository or supplied p
 ## ADR-011: Keep Seller capability distinct from Vendor business and Store
 
 - **Context:** Marketplace permissions and a business entity have different identity, lifecycle, and ownership requirements.
-- **Decision:** Preserve User, Seller role/capability, Vendor, and Store as distinct concepts. Vendor and Store models are not yet implemented. A future design should add explicit Vendor membership and Store-to-Vendor ownership after product cardinalities are approved.
+- **Decision:** Preserve User, Seller role/capability, Vendor, and Store as distinct concepts. Represent Vendor application, business, membership, and Store separately. Do not use the global SELLER role as proof of resource ownership.
 - **Alternatives:** Treat a User with the SELLER role as the business; attach a single Store directly to a User.
-- **Trade-offs:** Separate entities support multiple staff members and potentially multiple stores per business, but require scoped membership checks, lifecycle rules, and additional persistence.
-- **Current status:** Distinction is a design recommendation for Phase 2. Existing code only has User/Role and seeded Seller permission names.
-- **Record type:** Recommended from domain analysis; not a pre-existing formal decision.
+- **Trade-offs:** Separate entities support multiple staff members and multiple Vendor memberships per User, but require scoped membership checks and lifecycle rules. The initial design intentionally limits each Vendor to one Store.
+- **Current status:** Approved persistence design is in Prisma schema and deployed to development. Runtime onboarding and scoped authorization are not implemented.
+- **Record type:** Approved in Phase 2 design discussion; this ADR entry is recorded now and was not a pre-existing formal ADR.
 
 ## ADR-012: Postpone production email provider integration
 
@@ -127,3 +127,57 @@ This is an ADR-style record of decisions visible in the repository or supplied p
 - **Trade-offs:** Delays independent deployment and scaling, but avoids distributed transactions and premature operational complexity.
 - **Current status:** Planned direction only; no microservices or inter-service contracts are implemented.
 - **Record type:** Project roadmap context, not a formal recorded ADR.
+
+## ADR-015: Enforce Vendor application and active-owner invariants in PostgreSQL
+
+- **Context:** Reapplication must preserve historical records, only one application per User may be pending, one application may produce at most one Vendor, and every Vendor must retain an active OWNER even under concurrent membership changes.
+- **Decision:** Use a partial unique index for `SUBMITTED` applications; unique foreign keys for Vendor source application and one Store per Vendor; CHECK constraints for decision metadata and canonical Store slugs; and deferred PostgreSQL constraint triggers for approved-application/Vendor pairing and active-owner existence. Protect application and domain history from physical deletion and preserve submitted application fields separately from mutable Vendor profile fields.
+- **Alternatives:** Enforce these rules only in Nest services; use ordinary unique constraints that prevent reapplication; use a singleton owner constraint.
+- **Trade-offs:** Database enforcement protects against concurrent or bypass writes, but custom SQL triggers are outside the Prisma schema and require manual review in future migrations. The deferred owner trigger makes Vendor creation and initial OWNER membership a single-transaction requirement. Multiple active OWNERs remain allowed.
+- **Current status:** Base and hardening SQL are present in generated, manually reviewed migrations, neither applied by this work. Prisma 7.10.1 validation/generation and application build passed; the PostgreSQL trigger behavior has not been executed against a database.
+- **Record type:** Approved Phase 2.1A database design and implementation; no earlier formal ADR existed.
+
+## ADR-016: Serialize Vendor membership invariants with a versioned guard row
+
+- **Context:** A deferred `SELECT FOR UPDATE` of an otherwise unchanged Vendor row can leave REPEATABLE READ transactions checking stale membership snapshots.
+- **Decision:** Use `Vendor.membershipInvariantVersion` as a transactional guard. The deferred owner validator increments it before counting active OWNER memberships. The internal version update is excluded from the Vendor status-validation trigger to avoid recursion. Keep multiple active OWNERs allowed and require Vendor plus initial OWNER creation in one transaction.
+- **Alternatives:** Require READ COMMITTED and reject stronger isolation; add a separate guard table; rely only on service-level locks.
+- **Trade-offs:** The version write serializes writers at READ COMMITTED and causes a stale REPEATABLE READ/SERIALIZABLE updater to receive a serialization failure rather than validate against an old snapshot. Trigger checks execute late, so mixed Vendor/membership lock orders can deadlock; PostgreSQL aborts a victim and callers need retry handling. Custom trigger SQL remains outside Prisma's schema representation.
+- **Current status:** Implemented in the applied hardening migration. The disposable PostgreSQL suite passed 18 integrity tests, including owner-guard concurrency coverage.
+- **Record type:** Approved hardening decision, recorded here during implementation.
+
+## ADR-017: Keep requested and current Vendor display names separate
+
+- **Context:** The applicant's proposed public name is an application snapshot; the Vendor's display name is a mutable business profile field.
+- **Decision:** Capture an optional `displayName` on `VendorApplication` and a separate optional mutable `displayName` on `Vendor`. The schema does not prescribe a fallback or approval-copy rule; future approval behavior must define it.
+- **Alternatives:** Store only `businessName`; use application display name as the permanent Vendor value.
+- **Trade-offs:** Preserves what the applicant requested while allowing the approved Vendor profile to change. An unset display name requires a presentation/fallback decision in the future application layer.
+- **Current status:** Both fields are in schema and deployed to development by the additive migration.
+- **Record type:** Approved implementation choice; this ADR entry is recorded now.
+
+## ADR-018: Reviewer ADMIN authorization remains in the application layer
+
+- **Context:** `decisionByUserId` is a User foreign key and cannot by itself prove that the reviewer has ADMIN privileges.
+- **Decision:** Preserve reviewer authorization as a future application-layer check using current RBAC data. The migration records a reviewer and blocks self-review but does not encode the ADMIN role in a cross-table trigger.
+- **Alternatives:** Add role-dependent database triggers; rely on the foreign key alone.
+- **Trade-offs:** Keeps RBAC enforcement in the existing Nest authorization boundary, but review services must explicitly require ADMIN and tests must cover unauthorized reviewers.
+- **Current status:** No reviewer service or endpoint exists; this remains pending implementation.
+- **Record type:** Explicitly approved boundary for this phase.
+
+## ADR-019: Isolate Vendor/PostgreSQL integration tests in a pinned disposable target
+
+- **Context:** The Vendor/Store migrations contain custom PostgreSQL checks and deferred triggers whose behavior cannot be validated by Prisma schema checks or mocked tests. The suite must never fall back to the development database.
+- **Decision:** Keep the database suite outside the ordinary Vitest tests. Load only the direct URL from ignored `.env.test.local`, compare its SHA-256 fingerprint to a reviewed target pin before constructing a PostgreSQL pool, refuse pre-existing public-schema objects or leftover test schemas, then use a random temporary schema for migrations and test data. Drop only that generated schema in the runner's `finally` cleanup.
+- **Alternatives:** Use the application `DATABASE_URL` fallback, infer the target from `current_database()` (which may be a provider-generic physical name), share the ordinary test suite, or leave persistent fixtures in public.
+- **Trade-offs:** The exact connection URL must be re-reviewed and its fingerprint updated if the provider rotates it. Temporary schemas and separate connections allow repeatable cleanup and concurrency coordination, but PostgreSQL visibility/trigger behavior still requires running the dedicated suite. A process termination before cleanup can leave a prefixed schema; the runner refuses to continue until that state is reviewed.
+- **Current status:** The pinned disposable harness has run; the reported Vendor suite passed 18 integrity tests and its temporary schema was cleaned with RESTRICT-only drops. The development database is a separately verified resource.
+- **Record type:** Safety design recorded during harness implementation; not a prior formal ADR.
+
+## Development migration deployment record — 2026-12-11
+
+- Prisma Console identified the selected development resource as the `commercescale` database in the `commercescale` project, separate from disposable test resources.
+- `prisma.config.ts` selects `DIRECT_URL` for CLI operations. Before deployment, the Console ledger contained only the initial auth migration; the three pending migrations were unapplied and Vendor/Store tables were absent from `public`.
+- No retained automated backup was listed. A current 12-hour PITR window and restore into a separate database were available.
+- The initial sandboxed CLI error was caused by DNS/network restrictions. With network access, `prisma migrate deploy` applied all three pending migrations. A final `migrate status` reported the database up to date.
+- Post-deployment catalog inspection verified all four Vendor/Store tables, the migrations' CHECK and foreign-key constraints, enabled custom triggers, and all four successful migration-ledger rows.
+- Prisma validation and Client generation passed, as did build, lint, and 52/52 unit tests. The first unit-test run's loopback `EPERM` failures passed when rerun with loopback access.

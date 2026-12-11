@@ -2,7 +2,7 @@
 
 ## Purpose and scope
 
-CommerceScale is a multi-vendor marketplace backend. The intended product supports customer accounts and shopping alongside vendor onboarding, storefronts, orders, and payments. At present, the repository contains the application foundation, health endpoint, authentication, authorization, security integration, and user/address/authentication persistence. The marketplace domains are planned and are not implemented yet.
+CommerceScale is a multi-vendor marketplace backend. The intended product supports customer accounts and shopping alongside vendor onboarding, storefronts, orders, and payments. The repository contains the application foundation, health endpoint, authentication, authorization, and security integration. Vendor and Store persistence is in the Prisma schema and has been applied to the development database; Vendor and Store application behavior is not implemented.
 
 This document distinguishes the **implemented architecture** from the **planned architecture**. Statements about current code are based on the repository, especially `src/`, `prisma/schema.prisma`, migrations, tests, package configuration, and README. Test execution history is summarized separately in `IMPLEMENTATION_STATUS.md` and `ENGINEERING_JOURNAL.md`.
 
@@ -22,7 +22,7 @@ The repository declares:
 - Vitest for unit, integration-style, and PostgreSQL concurrency tests.
 - Arcjet for request-security evaluation.
 
-These versions are those declared in `package.json`; installed/runtime versions were not rechecked as part of writing this document.
+The installed Prisma CLI and Client were verified as 7.10.1 during Phase 2.1A schema work. Other versions above are from `package.json` declarations.
 
 ### NestJS modules
 
@@ -35,7 +35,7 @@ These versions are those declared in `package.json`; installed/runtime versions 
 | `ArcjetModule` | Global Arcjet client, service, and guard | Implemented; policies are `DRY_RUN` |
 | `PrismaModule` | Global Prisma service lifecycle and database client | Implemented |
 
-`AppModule` imports Config, Prisma, Arcjet, Auth, Authorization, and Health. Nest's sample `AppController` and `AppService` are still present. There are no Vendor, Store, Catalog, Order, or Payment modules.
+`AppModule` imports Config, Prisma, Arcjet, Auth, Authorization, and Health. Nest's sample `AppController` and `AppService` are still present. There are no Vendor, Store, Catalog, Order, or Payment application modules/controllers/services.
 
 ### Request lifecycle and global behavior
 
@@ -57,7 +57,7 @@ Login issues a short-lived JWT access token with `sub` (user ID) and `sid` (sess
 
 Refresh rotation consumes each refresh token conditionally, creates a successor within the transaction, and revokes the session family when a consumed token is replayed. Logout revokes the current session family; logout-all revokes all active sessions for the user. Session creation, rotation, and logout-all coordinate on a transaction-scoped lock of the User row.
 
-RBAC uses explicit `UserRole` and `RolePermission` join models. Role checks allow any role listed by the route decorator; permission checks require every listed permission. Seeded names include `CUSTOMER`, `SELLER`, and `ADMIN`. A role establishes a user-level capability only. The current implementation has no business membership or resource ownership model, so `SELLER` does not prove access to a particular Vendor or Store.
+RBAC uses explicit `UserRole` and `RolePermission` join models. Role checks allow any role listed by the route decorator; permission checks require every listed permission. Seeded names include `CUSTOMER`, `SELLER`, and `ADMIN`. A role establishes a user-level capability only. The schema now defines `VendorMembership` for resource-scoped membership, but no runtime guard or service uses it yet; `SELLER` still does not prove access to a particular Vendor or Store.
 
 ### PostgreSQL and Prisma integration
 
@@ -67,7 +67,7 @@ RBAC uses explicit `UserRole` and `RolePermission` join models. Role checks allo
 
 ### Existing data model
 
-`prisma/schema.prisma` currently defines nine models and two enums:
+`prisma/schema.prisma` defines thirteen models and seven enums. The five Vendor/Store enums and four models are present in the schema; their migrations were applied to the CommerceScale development database on 2026-12-11:
 
 | Entity | Main relationships and constraints |
 |---|---|
@@ -80,25 +80,38 @@ RBAC uses explicit `UserRole` and `RolePermission` join models. Role checks allo
 | `RefreshToken` | Belongs to Session; unique token hash and replacement reference; indexed by session and expiry |
 | `EmailVerificationToken` | Belongs to User; unique token hash; indexed by user and expiry |
 | `Address` | Belongs to User; includes `isDefault`, with no database constraint limiting a user to one default address |
+| `VendorApplication` | Belongs to applicant User; optional reviewer User; preserves typed submitted business information, including an optional requested display name, and one decision; partial unique index permits only one `SUBMITTED` application per applicant |
+| `Vendor` | Has a unique immutable source application, legal/business name, optional mutable display name, typed mutable business profile, and an internal membership-invariant version |
+| `VendorMembership` | Connects User and Vendor with role/status; unique `(vendorId, userId)`; optional restrictive creator reference; deferred migration trigger requires at least one active OWNER at transaction commit |
+| `Store` | Belongs to one Vendor; unique Vendor and globally unique slug; migration check requires canonical lowercase slugs |
 
 `UserStatus` contains pending verification, active, suspended, and deactivated states. `AddressType` contains home, work, and other. IDs use PostgreSQL UUIDs. The migrations create quoted model/field names matching Prisma defaults; the schema does not define explicit `@@map` or `@map` naming overrides.
 
-The checked-in SQL migrations create the initial user/auth schema and add email-verification tokens. They do not contain vendor or commerce domain tables. A migration's presence in source does not establish whether it has been applied in any particular environment.
+The checked-in SQL migrations create the initial user/auth schema, add email-verification tokens, add the Vendor/Store domain, and add a hardening revision. The hardening revision adds optional requested application display name, optional Vendor display name, optional membership creator, and the Vendor membership-invariant version. It replaces trigger functions to make application identity/details, Vendor source application, membership identity, and Store ownership immutable. It also adds timestamp checks. These migrations were generated and manually reviewed, then applied to the development database on 2026-12-11. Post-deployment inspection confirmed the Vendor/Store tables, validated SQL constraints, enabled custom triggers, and four successful migration-ledger entries. The owner check updates the Vendor version row before recounting active OWNER memberships. This should serialize conflicting writers at READ COMMITTED; at REPEATABLE READ/SERIALIZABLE a stale competing update should abort with a serialization failure. The disposable PostgreSQL suite previously passed 18 integrity tests. The partial index is represented in Prisma with the `partialIndexes` preview feature; other CHECK constraints/triggers are custom SQL not validated by Prisma schema validation. The migration requires an approved application and its Vendor to be committed together.
+
+The 2026-12-11 deployment preflight independently identified the `commercescale` Prisma Console database. The initial CLI failure was caused by sandbox DNS/network restrictions; the network-enabled status and deploy commands succeeded. Prisma Console showed no retained automated backups, but a 12-hour PITR window with a current recovery point and restore into a separate database. All three pending migrations were deployed, and a final status check reported the database up to date.
+
+`scripts/test-vendor-postgres.mjs` is a separate `pg`-based integration harness. When explicitly run, it verifies a pinned fingerprint of the direct URL loaded from ignored `.env.test.local`, refuses a non-empty `public` schema or leftover test schema, creates a random temporary schema, applies the four checked-in SQL migrations there, runs constraint and concurrency cases, and drops only that schema. The reported Vendor suite result is 18 integrity tests passed; the generated temporary schema was subsequently cleaned with explicit `RESTRICT` drops. The test target is separate from the development database.
 
 ## Current limitations
 
 - Registration assigns only `CUSTOMER`; seller onboarding and seller role grant/revocation workflows do not exist.
 - Seeded seller and admin permission codes are not backed by Vendor/Store services or ownership checks.
-- There is no distinction represented in persistence between a human User, a Seller capability, a Vendor business, and a Store.
-- There is no application review history, vendor membership, store lifecycle, or resource-scoped authorization.
+- Vendor applications, Vendor businesses, memberships, and Stores are established in the development database; runtime services and APIs remain unimplemented.
+- No application review, Vendor, membership, or Store services/APIs exist; no resource-scoped runtime authorization uses `VendorMembership`.
+- Application data fields are immutable after submission and terminal applications are immutable under migration triggers. Reviewer actions are stored on the application; there is no separate event-history table.
+- Applications capture an optional requested `displayName`; the Vendor's optional display name is a separate mutable field. The schema does not prescribe a fallback or approval-copy rule.
+- Reviewer ADMIN authorization remains an application-layer responsibility; a User foreign key does not prove the reviewer has the ADMIN role.
+- `membershipInvariantVersion` is reserved for serialization. Membership writes acquire/update it as the guard before checking owner count. Future multi-Vendor writes must acquire guards in ascending Vendor ID order and handle deadlock/serialization retries.
 - The production email-delivery implementation is intentionally unconfigured.
 - Arcjet rules are in `DRY_RUN`, and Arcjet fails open on evaluation errors.
-- Current migration status is environment-specific and was not queried for this documentation task.
+- Development migration status was verified after deployment on 2026-12-11; other environments remain unverified.
 - Existing e2e coverage is a Nest starter sample; marketplace behavior has no tests because it does not exist yet.
+- A separate Vendor/Store PostgreSQL integration harness is pinned to the disposable test resource and is outside the ordinary Vitest suite. Its latest reported run passed 18 integrity tests; the temporary schema was cleaned with `RESTRICT` only.
 
-## Planned architecture
+## Planned application behavior and future architecture
 
-The following is a domain direction for future work, not an implemented design or approved schema.
+The following separates approved persistence design from runtime behavior that still needs implementation.
 
 ### Vendor and Store
 
@@ -109,7 +122,7 @@ Preserve the distinction between:
 - **Vendor**: the business entity participating in the marketplace.
 - **Store**: a storefront owned by a Vendor.
 
-Vendor onboarding should represent application and review state explicitly, with reviewer, decision time, and a reason for rejection. Vendor membership should connect Users to Vendors and support scoped responsibilities. Store should reference its Vendor. A Vendor-to-Store one-to-many relationship is a reasonable starting option if the product confirms that a business may manage multiple stores. The cardinalities and lifecycle policies require product approval before schema work.
+The approved persistence design represents onboarding and review state with `VendorApplication`, reviewer, decision time, and rejection reason. `VendorMembership` connects Users to Vendors; `Store` references its Vendor. The schema enforces one Store per Vendor. Future services must implement approval transactions, owner membership creation, membership management, store lifecycle, and resource-scoped authorization. Review endpoints must verify ADMIN authorization in the application layer. The PostgreSQL suite passed its 18 integrity tests before the migrations were applied to development on 2026-12-11.
 
 ### Order and Payment
 

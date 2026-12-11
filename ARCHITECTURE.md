@@ -2,7 +2,7 @@
 
 ## Purpose and scope
 
-CommerceScale is a multi-vendor marketplace backend. The intended product supports customer accounts and shopping alongside vendor onboarding, storefronts, orders, and payments. The repository contains the application foundation, health endpoint, authentication, authorization, and security integration. Vendor and Store persistence is in the Prisma schema and has been applied to the development database; Vendor and Store application behavior is not implemented.
+CommerceScale is a multi-vendor marketplace backend. The intended product supports customer accounts and shopping alongside vendor onboarding, storefronts, orders, and payments. The repository contains the application foundation, health endpoint, authentication, authorization, security integration, and Vendor Application self-service endpoints. Vendor and Store persistence is in the Prisma schema and has been applied to the development database; admin review, Vendor membership, and Store application behavior are not implemented.
 
 This document distinguishes the **implemented architecture** from the **planned architecture**. Statements about current code are based on the repository, especially `src/`, `prisma/schema.prisma`, migrations, tests, package configuration, and README. Test execution history is summarized separately in `IMPLEMENTATION_STATUS.md` and `ENGINEERING_JOURNAL.md`.
 
@@ -34,8 +34,13 @@ The installed Prisma CLI and Client were verified as 7.10.1 during Phase 2.1A sc
 | `HealthModule` | Public `/api/v1/health` health response | Implemented |
 | `ArcjetModule` | Global Arcjet client, service, and guard | Implemented; policies are `DRY_RUN` |
 | `PrismaModule` | Global Prisma service lifecycle and database client | Implemented |
+| `VendorApplicationsModule` | Authenticated application submission, applicant-scoped history, and detail reads | Implemented; no review or Vendor creation workflow |
 
-`AppModule` imports Config, Prisma, Arcjet, Auth, Authorization, and Health. Nest's sample `AppController` and `AppService` are still present. There are no Vendor, Store, Catalog, Order, or Payment application modules/controllers/services.
+`AppModule` imports Config, Prisma, Arcjet, Auth, Authorization, Health, and VendorApplications. Nest's sample `AppController` and `AppService` are still present. There are no Vendor membership, Store, Catalog, Order, or Payment application modules/controllers/services.
+
+### Vendor application self-service
+
+`VendorApplicationsModule` exposes `POST /api/v1/vendor-applications`, `GET /api/v1/vendor-applications`, and `GET /api/v1/vendor-applications/:id`. Every route uses the global JWT/session guard. Submission derives `applicantUserId` from `@CurrentUser()`, allows only business snapshot fields, and maps the pending-applicant unique violation to 409. List, cursor validation, and detail queries are scoped to the authenticated applicant. The API does not expose snapshot editing, deletion, withdrawal, approval, rejection, Vendor creation, or Seller role assignment. DTOs retain free-form `businessType`, optional `displayName`, trim strings, and uppercase the two-character country code.
 
 ### Request lifecycle and global behavior
 

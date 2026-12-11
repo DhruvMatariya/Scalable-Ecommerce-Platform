@@ -318,3 +318,37 @@ Proceed with the next Vendor/Store runtime implementation phase; the database pe
 ## Open questions
 
 None for this deployment.
+
+---
+
+# Memory — Vendor Application Self-Service API
+
+Last updated: 2026-12-11
+
+## What was built
+
+Added `src/modules/vendor-applications/` with submit, applicant-scoped list, and applicant-scoped detail endpoints, then registered the module in `AppModule`. Added DTO, service, and route integration tests. Updated `IMPLEMENTATION_STATUS.md`, `ARCHITECTURE.md`, and `ENGINEERING_JOURNAL.md`.
+
+## Decisions made
+
+- `businessType` stays free form and `displayName` is optional.
+- Submission takes applicant identity only from the authenticated user, sets status to `SUBMITTED`, and relies on database defaults for timestamps.
+- Applicant reads and pagination cursors are scoped to the current user. Only the pending-application unique constraint maps to HTTP 409.
+- No Vendor, membership, Seller role, snapshot update, admin review, or migration behavior was added.
+
+## Problems solved
+
+- DTO lengths match Prisma column limits; text is trimmed, contact values preserve case/content, and country codes are uppercased.
+- Route integration tests use the real JWT/session guards with mocked Prisma state. The first sandboxed route test hit loopback `EPERM`; rerunning with local socket permission passed.
+
+## Current state
+
+Focused tests passed 12/12; the final `npm test` rerun passed 64/64 across 19 files after the last route assertion. `npm run build`, final `npm run lint`, `npx prisma validate`, and `git diff --check` passed. Build regenerated Prisma Client 7.10.1. No database was accessed or changed. Vendor PostgreSQL status documentation now reflects the recorded 18/18 pass and successful RESTRICT-only cleanup.
+
+## Next session starts with
+
+Review the new Vendor Application API diff and proceed to separately scoped Admin Review design only when requested. Keep Vendor creation, membership, and Store APIs out of this self-service module.
+
+## Open questions
+
+No open implementation blockers for the approved self-service scope.

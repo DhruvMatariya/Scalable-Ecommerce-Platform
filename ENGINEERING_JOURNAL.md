@@ -1,5 +1,14 @@
 # Engineering Journal
 
+## Vendor application self-service API — 2026-12-11
+
+- **Implemented:** Added `VendorApplicationsModule` with authenticated submission, cursor-paginated applicant history, and applicant-scoped detail reads. Registered it in `AppModule`.
+- **Security decisions:** Applicant identity comes only from `@CurrentUser().id`; status is set to `SUBMITTED`; unknown body properties remain rejected. Reads bind the applicant ID into database predicates, including cursor validation. Only the known pending-application unique index maps to 409. No Vendor or membership is created and no role is granted.
+- **Validation:** DTO maxima follow the Prisma column lengths. Business type remains free form; display name is optional. Text values are trimmed without case-folding business/contact values; country code is trimmed and uppercased.
+- **Tests:** Added focused service and route integration coverage using real JWT/session guards and mocked Prisma persistence. Focused tests passed 12/12; the full Vitest suite passed 64/64.
+- **Verification:** Build, lint, Prisma validation, and `git diff --check` passed. No database was accessed or changed.
+- **Scope:** No Prisma schema, migration, or database changes. Admin review, withdrawal, Vendor Membership, and Store APIs remain out of scope.
+
 This journal summarizes implementation history from the repository and `memory.md` handoff notes. **Historical** means a result or event was recorded in those notes; it was not freshly reproduced while writing this document. No tests or database commands were run for this documentation task.
 
 ## Project foundation — historical handoff

@@ -13,7 +13,8 @@ This status reflects the repository after the 2026-12-11 development migration d
 | Arcjet | Partially implemented; historical tests recorded | Integrated but disabled when unconfigured and policies remain `DRY_RUN` |
 | Vendor & Store database schema | Implemented and deployed to development | No services, approval workflow, membership APIs, or Store APIs |
 | Vendor & Store PostgreSQL test harness | Implemented; 18 integrity tests passed | Disposable target used a generated schema and RESTRICT-only cleanup |
-| Vendor & Store runtime behavior | Not implemented | Approval and scoped authorization remain pending |
+| Vendor application self-service | Implemented; focused tests added | Submission and applicant-scoped cursor history/detail only; no review workflow |
+| Vendor approval, membership, and Store runtime behavior | Not implemented | Approval and scoped membership authorization remain pending |
 | Catalog, Order, Payment | Not implemented | Future marketplace domains |
 | Production email | Not implemented | Provider integration intentionally postponed |
 | Microservices | Planned only | Current code is a modular monolith |
@@ -26,9 +27,10 @@ This status reflects the repository after the 2026-12-11 development migration d
 - **Health:** Public health endpoint.
 - **Arcjet:** Global client/service/guard integration and route policy metadata, currently `DRY_RUN`.
 - **Prisma:** Global injected Prisma service using PostgreSQL adapter.
+- **Vendor applications:** Authenticated submission, cursor-paginated applicant history, and applicant-scoped detail reads. Submission uses the partial unique index as the concurrency authority and exposes only the submitted business snapshot.
 - **Vendor & Store persistence:** Four models and five enums, with immutable typed application snapshots, separate optional requested/current display names, a restrictive optional membership creator, and a per-Vendor invariant version. Database protections are deployed in reviewed additive migrations.
 
-Source is present for these capabilities. Project handoff notes historically report successful builds and tests, but this status update did not execute them.
+Project handoff notes include prior verification history. Current Vendor Application implementation checks are recorded below and in the Engineering Journal.
 
 ## Partial implementation and pending features
 
@@ -42,6 +44,7 @@ Source is present for these capabilities. Project handoff notes historically rep
 
 - `SELLER`, seller permissions, and `seller:approve` exist in the RBAC seed, but there is no application workflow to grant seller access or enforce it against Vendor/Store resources. The schema does not assign roles.
 - `VendorMembership` exists in the schema, but no runtime service/guard uses membership status for authorization.
+- Vendor application self-service does not implement admin review, withdrawal, snapshot editing, Vendor creation, memberships, or Store APIs. The API does not grant `SELLER`; future resource access must use VendorMembership.
 - Arcjet does not currently enforce rate limits or bot rules because policies are `DRY_RUN`. Evaluation errors fail open; absent configuration disables Arcjet.
 - Trusted ingress/client IP behavior and production live-policy tuning are not verified in this repository review.
 
@@ -56,8 +59,8 @@ Source is present for these capabilities. Project handoff notes historically rep
 - Address the historically recorded standalone TypeScript test typing errors in `auth.routes.integration.spec.ts` and `email-verification.service.spec.ts` when test-maintenance work is scheduled.
 - `Address.isDefault` has no schema-level constraint ensuring at most one default address per user.
 - The new PostgreSQL CHECK constraints and triggers are custom migration SQL and are not represented in Prisma schema. Future migration diffs and reviews must preserve them.
-- The migration makes application submissions immutable, requires approval and Vendor creation in one transaction, protects business-domain records from hard delete/truncate, and enforces the active-owner invariant. These custom SQL constraints/triggers have not been executed against PostgreSQL; add integration coverage before deployment.
-- The active-owner validator now updates `membershipInvariantVersion` before checking membership state. This is designed to serialize at READ COMMITTED and force stale REPEATABLE READ/SERIALIZABLE transactions to abort on a concurrent update. This is not proven until tested against PostgreSQL.
+- The migration makes application submissions immutable, requires approval and Vendor creation in one transaction, protects business-domain records from hard delete/truncate, and enforces the active-owner invariant. The disposable Vendor PostgreSQL suite has passed; preserve these SQL-only invariants in future migrations.
+- The active-owner validator updates `membershipInvariantVersion` before checking membership state to serialize concurrent ownership changes. The disposable Vendor PostgreSQL suite exercises this invariant; preserve those tests when changing the membership flow.
 - Future membership writes must use a consistent Vendor guard-before-membership lock order, sort multiple Vendor IDs, and retry deadlock/serialization failures. Review endpoints must check ADMIN in the Nest application layer; the database only records reviewer User ID and prohibits self-review.
 - README remains largely starter documentation, and migration wording does not identify an environment.
 
@@ -71,8 +74,15 @@ These items are follow-up areas inferred from the implementation; this document 
 - Mocked HTTP auth route integration tests using the real Passport/JWT path with mocked persistence.
 - Arcjet and health HTTP integration test.
 - `test/auth-concurrency.postgres.test.ts` for PostgreSQL refresh/session/logout-all concurrency.
-- `scripts/test-vendor-postgres.mjs`, a separate PostgreSQL harness for Vendor/Store migrations, constraints, history protections, owner concurrency, and deadlock/retry behavior. It is not part of the regular Vitest suite and has **not** been run.
+- `scripts/test-vendor-postgres.mjs`, a separate PostgreSQL harness for Vendor/Store migrations, constraints, history protections, owner concurrency, and deadlock/retry behavior. It is not part of the regular Vitest suite; the recorded 18 integrity tests passed against the disposable test resource.
 - `test/app.e2e-spec.ts`, a starter root-route e2e test; it is not an auth or marketplace e2e suite.
+
+### Vendor Application self-service implementation verification — 2026-12-11
+
+- Focused Vendor Application service and route tests: **12/12 passed**.
+- `npm test`: **64/64 tests passed** across 19 files.
+- `npm run build`, `npm run lint`, `npx prisma validate`, and `git diff --check`: passed.
+- Route integration tests use mocked Prisma persistence. No database was accessed or changed; no migration or PostgreSQL harness was run for this API implementation.
 
 ### Historical results (not rerun)
 
@@ -102,7 +112,7 @@ These items are follow-up areas inferred from the implementation; this document 
 - After that check, the runner refuses a non-empty `public` schema or a leftover `commercescale_vendor_test_` schema. It creates a random temporary schema, marks it, applies the four checked-in migrations only within that schema, and drops only that generated schema during normal/error cleanup. No rows are deleted from protected Vendor tables.
 - The tests use independent PostgreSQL clients for concurrent transactions. Barriers release transactions only after each has staged the intended changes; lock-state checks poll `pg_stat_activity` to establish actual blocking before continuing. The suite asserts expected SQLSTATEs and includes a full ordered retry after an induced deadlock.
 - Coverage is implemented for application lifecycle/metadata and immutability, one pending application per applicant, approval/Vendor atomicity, source immutability and uniqueness, initial and multiple active OWNER memberships, last-owner changes, READ COMMITTED and REPEATABLE READ races, concurrent ownership transfers, Vendor status checks, Store slug constraints/uniqueness, membership/Store identity immutability, DELETE/TRUNCATE protection, and deadlock/retry handling.
-- `.env.test.local` currently exists, is Git-ignored, non-empty, and has mode `600`; this document does not contain its URL. This task did not open a database connection, execute SQL, apply migrations, or run the integration harness. Harness behavior and concurrency assertions remain **unverified**.
+- `.env.test.local` is Git-ignored and has restrictive permissions; its value is not documented. The disposable Vendor harness was executed separately and passed all 18 integrity tests; cleanup later succeeded using RESTRICT-only drops.
 
 ### Harness safety revision
 
@@ -110,8 +120,8 @@ These items are follow-up areas inferred from the implementation; this document 
 - Cleanup now requires the exact generated schema, matching owner and committed marker, checks for external dependencies, and drops objects with `RESTRICT` only. Schema setup and each migration are transactional; cleanup uses a fresh pool connection when possible.
 - Deadlock coverage accepts either PostgreSQL victim and retries the complete failed transfer once in canonical Vendor ID order. The retry classifier remains limited to `40001` and `40P01`; `23514` is explicitly excluded.
 - Runtime checks require restrictive `.env.test.local` permissions and retain the pinned URL fingerprint. No credential values are logged.
-- **Verification status:** Static checks only. No connection, SQL, migration, or integration test was run. Cleanup behavior, deadlock handling, and PostgreSQL concurrency semantics remain unverified until the approved suite is executed.
-- **Follow-up:** Every transaction cleanup now destroys its client if `ROLLBACK` fails, including setup/migration admin connections; cleanup diagnostics are recorded without replacing the original failure. READ COMMITTED owner removal and independent ownership transfers require an observed wait on the Vendor guard holder before proceeding. The transfer assertions check both source and target membership states. This follow-up has not been run against PostgreSQL.
+- **Verification status:** The disposable Vendor PostgreSQL harness passed all 18 integrity tests. Its temporary schema was subsequently cleaned using RESTRICT-only drops. The harness does not run as part of Vitest.
+- **Follow-up:** Every transaction cleanup now destroys its client if `ROLLBACK` fails, including setup/migration admin connections; cleanup diagnostics are recorded without replacing the original failure. READ COMMITTED owner removal and independent ownership transfers require an observed wait on the Vendor guard holder before proceeding. The transfer assertions check both source and target membership states; the recorded 18-test pass covers this suite.
 - If the provider rotates the direct connection URL, the target fingerprint will no longer match and the runner will stop before connecting; review the target and fingerprint change together.
 
 ## Migrations and database status

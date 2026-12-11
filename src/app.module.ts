@@ -5,6 +5,7 @@ import { ArcjetModule } from './common/security/arcjet/arcjet.module.js';
 import { AuthModule } from './modules/auth/auth.module.js';
 import { AuthorizationModule } from './modules/authorization/authorization.module.js';
 import { HealthModule } from './modules/health/health.module.js';
+import { AdminVendorApplicationsModule } from './modules/admin/vendor-applications/admin-vendor-applications.module.js';
 import { VendorApplicationsModule } from './modules/vendor-applications/vendor-applications.module.js';
 
 @Module({
@@ -16,6 +17,7 @@ import { VendorApplicationsModule } from './modules/vendor-applications/vendor-a
     AuthorizationModule,
     HealthModule,
     VendorApplicationsModule,
+    AdminVendorApplicationsModule,
   ],
 })
 export class AppModule {}

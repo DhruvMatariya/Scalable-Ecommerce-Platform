@@ -11,10 +11,11 @@ This status reflects the repository after the 2026-12-11 development migration d
 | Authentication | Implemented; historically tested | Registration, email verification, login, JWT, refresh rotation, sessions, logout |
 | Authorization | Implemented; historically tested | Database-derived user-level roles and permissions; no resource ownership |
 | Arcjet | Partially implemented; historical tests recorded | Integrated but disabled when unconfigured and policies remain `DRY_RUN` |
-| Vendor & Store database schema | Implemented and deployed to development | No services, approval workflow, membership APIs, or Store APIs |
+| Vendor & Store database schema | Implemented and deployed to development | Schema and custom constraints unchanged by runtime implementation |
 | Vendor & Store PostgreSQL test harness | Implemented; 18 integrity tests passed | Disposable target used a generated schema and RESTRICT-only cleanup |
-| Vendor application self-service | Implemented; focused tests added | Submission and applicant-scoped cursor history/detail only; no review workflow |
-| Vendor approval, membership, and Store runtime behavior | Not implemented | Approval and scoped membership authorization remain pending |
+| Vendor application self-service | Implemented and tested | Submission and applicant-scoped cursor history/detail |
+| Admin Vendor Application review | Implemented and tested | ADMIN plus `seller:approve` protected list/detail, approval, and rejection |
+| Vendor membership management and Store runtime behavior | Not implemented | Only approval-created initial OWNER membership exists |
 | Catalog, Order, Payment | Not implemented | Future marketplace domains |
 | Production email | Not implemented | Provider integration intentionally postponed |
 | Microservices | Planned only | Current code is a modular monolith |
@@ -28,6 +29,7 @@ This status reflects the repository after the 2026-12-11 development migration d
 - **Arcjet:** Global client/service/guard integration and route policy metadata, currently `DRY_RUN`.
 - **Prisma:** Global injected Prisma service using PostgreSQL adapter.
 - **Vendor applications:** Authenticated submission, cursor-paginated applicant history, and applicant-scoped detail reads. Submission uses the partial unique index as the concurrency authority and exposes only the submitted business snapshot.
+- **Admin Vendor Applications:** `seller:approve` and ADMIN guarded review queue/details, conditional rejection, and atomic approval that creates a Vendor and initial ACTIVE OWNER membership.
 - **Vendor & Store persistence:** Four models and five enums, with immutable typed application snapshots, separate optional requested/current display names, a restrictive optional membership creator, and a per-Vendor invariant version. Database protections are deployed in reviewed additive migrations.
 
 Project handoff notes include prior verification history. Current Vendor Application implementation checks are recorded below and in the Engineering Journal.
@@ -42,9 +44,10 @@ Project handoff notes include prior verification history. Current Vendor Applica
 
 ### Authorization and security
 
-- `SELLER`, seller permissions, and `seller:approve` exist in the RBAC seed, but there is no application workflow to grant seller access or enforce it against Vendor/Store resources. The schema does not assign roles.
+- `SELLER`, seller permissions, and `seller:approve` exist in the RBAC seed. Admin review checks `seller:approve`; there is still no workflow to grant Seller access or enforce seller permissions against Vendor/Store resources. The schema does not assign roles.
 - `VendorMembership` exists in the schema, but no runtime service/guard uses membership status for authorization.
-- Vendor application self-service does not implement admin review, withdrawal, snapshot editing, Vendor creation, memberships, or Store APIs. The API does not grant `SELLER`; future resource access must use VendorMembership.
+- Vendor application self-service does not implement withdrawal or snapshot editing. Admin approval creates a Vendor and initial membership only; it does not grant `SELLER`. Future resource access must use VendorMembership.
+- Admin review does not implement withdrawal, email notification, Vendor profile editing, membership management, or Store creation. Approval copies the optional requested display name exactly, including null, and preserves the application snapshot.
 - Arcjet does not currently enforce rate limits or bot rules because policies are `DRY_RUN`. Evaluation errors fail open; absent configuration disables Arcjet.
 - Trusted ingress/client IP behavior and production live-policy tuning are not verified in this repository review.
 
@@ -67,6 +70,14 @@ Project handoff notes include prior verification history. Current Vendor Applica
 These items are follow-up areas inferred from the implementation; this document does not claim a complete external security review.
 
 ## Tests and verification
+
+### Admin Vendor Application review implementation verification — 2026-12-11
+
+- Read-only Prisma Console query confirmed `seller:approve` exists and is assigned to `ADMIN` in the CommerceScale development resource; the seed file was not treated as proof of runtime state.
+- Focused admin service and route tests: **17/17 passed**.
+- `npm test`: **81/81 passed** across 21 files.
+- `npm run build`, `npm run lint`, `npx prisma validate`, and `git diff --check`: passed.
+- Route tests use real JWT/session and RBAC guards with mocked Prisma persistence. No application data was changed. No migrations were run.
 
 ### Test inventory
 
@@ -152,13 +163,23 @@ The seed script is designed to create CUSTOMER, SELLER, and ADMIN roles and perm
 ## Phase 2: Vendor & Store roadmap
 
 1. Apply the reviewed migrations to development — complete 2026-12-11.
-2. Implement application submission and admin review in a transaction that changes status, creates Vendor, and creates the initial OWNER membership atomically.
+2. Application submission and admin review — implemented; approval transitions state and creates Vendor plus initial OWNER membership atomically.
 3. Implement Vendor membership/profile operations and Store lifecycle operations.
 4. Add resource-scoped authorization using active VendorMembership; the SELLER role must not serve as ownership proof.
 5. The pinned disposable Vendor PostgreSQL suite passed 18 integrity tests; its temporary schema cleanup succeeded with RESTRICT-only drops.
 6. Add unit and route tests for application transitions, reviewer authorization, membership roles/statuses, Store slug normalization, and per-Vendor Store uniqueness.
 
-Database schema deployment is complete; Phase 2 runtime behavior remains pending.
+Database schema deployment, application self-service, and admin review are implemented; membership management and Store runtime behavior remain pending.
+
+### Admin Vendor Approval real PostgreSQL verification — 2026-12-11
+
+- Added `npm run test:vendor-admin-postgres`, which uses the existing pinned disposable PostgreSQL harness, applies the checked-in migrations to its generated marked schema, and runs only the Admin approval/rejection cases. The harness fingerprint and target checks remain in force; no development or production database was used, and no schema or migration file changed.
+- Tests load the production `AdminVendorApplicationsService` in a Nest testing module and inject a real Prisma Client backed by PrismaPg. Prisma sessions are pinned to the exact temporary schema and checked before use. Fixtures include an active verified applicant and a reviewer with ADMIN plus `seller:approve`.
+- Focused results: **7/7 PostgreSQL cases passed**. They cover successful approval and decision metadata, exact display-name copy for non-null and null values, unchanged application snapshot, atomic rollback on Vendor and OWNER membership insert failures, two independent concurrent approvals with one success and one 409 conflict, approval after rejection, and rejection without Vendor/membership creation.
+- The concurrency case observed both transactions in PostgreSQL lock waits, including the queued blocker chain. Exactly one Vendor and one ACTIVE OWNER membership committed. Deferred migration triggers accepted the atomic commit.
+- The temporary marked schema was removed by the harness using verified RESTRICT-only drops. No CASCADE was used; `ppg` and `public` were not modified.
+- Verification after implementation: `npm run build`, `npm run lint`, `npx prisma validate`, `npm test` (**81/81 across 21 files**), Node syntax check for the harness, and `git diff --check` all passed. The prior 18-case Vendor/Store integrity suite was not rerun; its earlier result remains historical and separate from these seven approval tests.
+- The regular Vitest service and route tests continue to use mocked Prisma persistence; this new harness suite exercises the actual production service transaction against PostgreSQL. It does not boot the HTTP server or independently retest the global authorization guards.
 
 ## Later roadmap
 

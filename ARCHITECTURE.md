@@ -2,7 +2,7 @@
 
 ## Purpose and scope
 
-CommerceScale is a multi-vendor marketplace backend. The intended product supports customer accounts and shopping alongside vendor onboarding, storefronts, orders, and payments. The repository contains the application foundation, health endpoint, authentication, authorization, security integration, and Vendor Application self-service endpoints. Vendor and Store persistence is in the Prisma schema and has been applied to the development database; admin review, Vendor membership, and Store application behavior are not implemented.
+CommerceScale is a multi-vendor marketplace backend. The intended product supports customer accounts and shopping alongside vendor onboarding, storefronts, orders, and payments. The repository contains the application foundation, health endpoint, authentication, authorization, security integration, Vendor Application self-service endpoints, and admin review. Vendor and Store persistence is in the Prisma schema and has been applied to the development database; Vendor membership management and Store application behavior are not implemented.
 
 This document distinguishes the **implemented architecture** from the **planned architecture**. Statements about current code are based on the repository, especially `src/`, `prisma/schema.prisma`, migrations, tests, package configuration, and README. Test execution history is summarized separately in `IMPLEMENTATION_STATUS.md` and `ENGINEERING_JOURNAL.md`.
 
@@ -34,13 +34,20 @@ The installed Prisma CLI and Client were verified as 7.10.1 during Phase 2.1A sc
 | `HealthModule` | Public `/api/v1/health` health response | Implemented |
 | `ArcjetModule` | Global Arcjet client, service, and guard | Implemented; policies are `DRY_RUN` |
 | `PrismaModule` | Global Prisma service lifecycle and database client | Implemented |
-| `VendorApplicationsModule` | Authenticated application submission, applicant-scoped history, and detail reads | Implemented; no review or Vendor creation workflow |
+| `VendorApplicationsModule` | Authenticated application submission, applicant-scoped history, and detail reads | Implemented |
+| `AdminVendorApplicationsModule` | Permission-protected review queue, details, approval, and rejection | Implemented; Vendor creation is approval-transaction-only |
 
-`AppModule` imports Config, Prisma, Arcjet, Auth, Authorization, Health, and VendorApplications. Nest's sample `AppController` and `AppService` are still present. There are no Vendor membership, Store, Catalog, Order, or Payment application modules/controllers/services.
+`AppModule` imports Config, Prisma, Arcjet, Auth, Authorization, Health, VendorApplications, and AdminVendorApplications. Nest's sample `AppController` and `AppService` are still present. There are no Vendor membership-management, Store, Catalog, Order, or Payment application modules/controllers/services.
 
 ### Vendor application self-service
 
 `VendorApplicationsModule` exposes `POST /api/v1/vendor-applications`, `GET /api/v1/vendor-applications`, and `GET /api/v1/vendor-applications/:id`. Every route uses the global JWT/session guard. Submission derives `applicantUserId` from `@CurrentUser()`, allows only business snapshot fields, and maps the pending-applicant unique violation to 409. List, cursor validation, and detail queries are scoped to the authenticated applicant. The API does not expose snapshot editing, deletion, withdrawal, approval, rejection, Vendor creation, or Seller role assignment. DTOs retain free-form `businessType`, optional `displayName`, trim strings, and uppercase the two-character country code.
+
+### Admin Vendor Application review
+
+`AdminVendorApplicationsModule` exposes `GET /api/v1/admin/vendor-applications`, `GET /api/v1/admin/vendor-applications/:id`, and POST approve/reject actions. The controller requires both `ADMIN` and `seller:approve`; the current development RBAC data was verified read-only to assign that permission to ADMIN. List/detail projections explicitly select review-relevant applicant fields and exclude credentials and session data. Review actions take reviewer identity from `@CurrentUser()`.
+
+Approval uses a default-isolation Prisma transaction and an atomic `UPDATE ... WHERE id = ? AND status = 'SUBMITTED'` claim. Only the winner creates a Vendor and the applicant's ACTIVE OWNER membership in the same transaction. Deferred database triggers enforce the approved-application/Vendor pair and active-owner invariant at commit. Vendor business fields are copied from the immutable application snapshot; `Vendor.displayName` copies `VendorApplication.displayName` directly, including null, and the application snapshot itself is not modified. Rejection conditionally transitions the application and records reviewer, time, and reason without deleting history. Already-decided applications return 409.
 
 ### Request lifecycle and global behavior
 
@@ -98,15 +105,16 @@ The 2026-12-11 deployment preflight independently identified the `commercescale`
 
 `scripts/test-vendor-postgres.mjs` is a separate `pg`-based integration harness. When explicitly run, it verifies a pinned fingerprint of the direct URL loaded from ignored `.env.test.local`, refuses a non-empty `public` schema or leftover test schema, creates a random temporary schema, applies the four checked-in SQL migrations there, runs constraint and concurrency cases, and drops only that schema. The reported Vendor suite result is 18 integrity tests passed; the generated temporary schema was subsequently cleaned with explicit `RESTRICT` drops. The test target is separate from the development database.
 
+`npm run test:vendor-admin-postgres` reuses that same target verification, migrations, marked schema, and RESTRICT-only cleanup, but runs seven focused Admin review cases. It imports the production `AdminVendorApplicationsService` into a Nest testing module and injects a real Prisma Client backed by PrismaPg. Each Prisma pool sets and verifies the run-specific schema as its search path. This tests the service transaction and PostgreSQL triggers without starting the HTTP server; global role/permission guards remain covered by mocked route integration tests. The latest focused run passed 7/7, including exact nullable display-name copy, rollback on both insert failure points, one-winner concurrent approval with a 409 loser, post-rejection conflict, and rejection without Vendor creation. `npm test` passes 81/81; build, lint, Prisma validation, harness syntax, and diff checks also pass. The earlier 18-case integrity suite was not rerun in this verification.
+
 ## Current limitations
 
 - Registration assigns only `CUSTOMER`; seller onboarding and seller role grant/revocation workflows do not exist.
 - Seeded seller and admin permission codes are not backed by Vendor/Store services or ownership checks.
-- Vendor applications, Vendor businesses, memberships, and Stores are established in the development database; runtime services and APIs remain unimplemented.
-- No application review, Vendor, membership, or Store services/APIs exist; no resource-scoped runtime authorization uses `VendorMembership`.
+- Vendor application self-service and admin review are implemented. Vendor profiles beyond approval-created records, membership management, and Store services/APIs remain unimplemented; no resource-scoped runtime authorization uses `VendorMembership` yet.
 - Application data fields are immutable after submission and terminal applications are immutable under migration triggers. Reviewer actions are stored on the application; there is no separate event-history table.
-- Applications capture an optional requested `displayName`; the Vendor's optional display name is a separate mutable field. The schema does not prescribe a fallback or approval-copy rule.
-- Reviewer ADMIN authorization remains an application-layer responsibility; a User foreign key does not prove the reviewer has the ADMIN role.
+- Applications capture an optional requested `displayName`; approval copies it to the Vendor's separate mutable display name as-is, including null. The application snapshot remains unchanged.
+- Reviewer ADMIN and `seller:approve` authorization is enforced in the application layer; the database User foreign key alone does not prove reviewer authorization.
 - `membershipInvariantVersion` is reserved for serialization. Membership writes acquire/update it as the guard before checking owner count. Future multi-Vendor writes must acquire guards in ascending Vendor ID order and handle deadlock/serialization retries.
 - The production email-delivery implementation is intentionally unconfigured.
 - Arcjet rules are in `DRY_RUN`, and Arcjet fails open on evaluation errors.
@@ -127,7 +135,7 @@ Preserve the distinction between:
 - **Vendor**: the business entity participating in the marketplace.
 - **Store**: a storefront owned by a Vendor.
 
-The approved persistence design represents onboarding and review state with `VendorApplication`, reviewer, decision time, and rejection reason. `VendorMembership` connects Users to Vendors; `Store` references its Vendor. The schema enforces one Store per Vendor. Future services must implement approval transactions, owner membership creation, membership management, store lifecycle, and resource-scoped authorization. Review endpoints must verify ADMIN authorization in the application layer. The PostgreSQL suite passed its 18 integrity tests before the migrations were applied to development on 2026-12-11.
+The persistence design represents onboarding and review state with `VendorApplication`, reviewer, decision time, and rejection reason. Admin review and atomic approval with initial owner membership are implemented. `VendorMembership` connects Users to Vendors; `Store` references its Vendor. The schema enforces one Store per Vendor. Membership management, Store lifecycle, and resource-scoped authorization remain future work. The PostgreSQL suite passed its 18 integrity tests before the migrations were applied to development on 2026-12-11.
 
 ### Order and Payment
 

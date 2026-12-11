@@ -17,6 +17,8 @@ const secretFile = resolve(root, '.env.test.local');
 const connectionCheckOnly = process.argv.includes('--connection-check-only');
 const preflightInspectOnly = process.argv.includes('--preflight-inspect-only');
 const cleanupOnly = process.argv.includes('--cleanup-only');
+const adminApprovalOnly = process.argv.includes('--admin-approval-only');
+const explicitCleanupSchema = process.argv.find((arg) => arg.startsWith('--cleanup-schema='))?.slice('--cleanup-schema='.length);
 const recordedCleanupSchema = 'commercescale_vendor_test_4bebb0d259494b86b19566838c667723';
 const expectedUrlSha256 = '2e1c00999b4b3266ac5b2351b7e4cafc7fb610ff636ef22f50707492b9fefd6b';
 const migrationFiles = [
@@ -33,6 +35,7 @@ const decisionAt = new Date('2025-01-02T00:00:00.000Z');
 const runId = randomUUID().replaceAll('-', '');
 const stopController = new AbortController();
 const activeTestClients = new Set();
+const activeAdminApprovalRuntimes = new Set();
 const destroyedClients = new WeakSet();
 
 let stopRequested = false;
@@ -293,7 +296,7 @@ async function createApplication(client, applicantUserId, overrides = {}) {
       id,
       applicantUserId,
       overrides.businessName ?? 'Test Business LLC',
-      overrides.displayName ?? 'Test Shop',
+      overrides.displayName === undefined ? 'Test Shop' : overrides.displayName,
       `${id}@application.vendor-test.invalid`,
       now,
       now,
@@ -411,8 +414,27 @@ async function runCase(name, operation) {
     console.log(`PASS ${name}`);
   } catch (error) {
     failedCases += 1;
-    const code = errorCode(error);
-    console.error(`FAIL ${name}${code ? ` [SQLSTATE ${code}]` : ''}`);
+    const safeFields = safeErrorFields(error, 'test case');
+    const safeErrorMessages = new Set([
+      'Timed out waiting for both approval transactions to block on the application row.',
+      'Both approval connections were not visible under their run-specific application names.',
+    ]);
+    if (typeof error?.message === 'string' && safeErrorMessages.has(error.message)) {
+      safeFields.errorContext = error.message;
+    }
+    if (typeof error?.name === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,60}$/.test(error.name)) {
+      safeFields.errorName = error.name;
+    }
+    if (typeof error?.code === 'string' && /^P[0-9]{4}$/.test(error.code)) {
+      safeFields.prismaCode = error.code;
+    }
+    if (typeof error?.meta?.modelName === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,80}$/.test(error.meta.modelName)) {
+      safeFields.modelName = error.meta.modelName;
+    }
+    if (typeof error?.meta?.table === 'string' && /^[A-Za-z0-9_ ."]{1,120}$/.test(error.meta.table)) {
+      safeFields.table = error.meta.table;
+    }
+    console.error(`FAIL ${name} ${JSON.stringify(safeFields)}`);
   }
 }
 
@@ -999,6 +1021,461 @@ async function runTests() {
   });
 }
 
+async function createAdminApprovalRuntime(databaseUrl, label) {
+  await import('reflect-metadata');
+  const { tsImport } = await import('tsx/esm/api');
+  const [{ AdminVendorApplicationsService }, { PrismaService }, { PrismaClient }, { Test }, { PrismaPg }] = await Promise.all([
+    tsImport('../src/modules/admin/vendor-applications/admin-vendor-applications.service.ts', import.meta.url),
+    tsImport('../src/lib/database/prisma.service.js', import.meta.url),
+    tsImport('../src/generated/prisma/client.ts', import.meta.url),
+    import('@nestjs/testing'),
+    import('@prisma/adapter-pg'),
+  ]);
+  // tsx/esbuild does not emit TypeScript's legacy design:paramtypes metadata.
+  Reflect.defineMetadata('design:paramtypes', [PrismaService], AdminVendorApplicationsService);
+
+  const adapterPool = new Pool({
+    connectionString: databaseUrl,
+    max: 1,
+    application_name: applicationName(label),
+    options: `-c search_path=${schemaName}`,
+    connectionTimeoutMillis: 10_000,
+    query_timeout: 20_000,
+    statement_timeout: 20_000,
+    lock_timeout: 15_000,
+  });
+  const prisma = new PrismaClient({ adapter: new PrismaPg(adapterPool, { schema: schemaName }) });
+  let testingModule;
+  let closed = false;
+  const runtime = {
+    prisma,
+    async close() {
+      if (closed) return;
+      closed = true;
+      activeAdminApprovalRuntimes.delete(runtime);
+      await testingModule?.close();
+      await prisma.$disconnect();
+      await adapterPool.end();
+    },
+  };
+
+  try {
+    await prisma.$connect();
+    await prisma.$queryRawUnsafe('SELECT pg_backend_pid() AS pid');
+    const schemaProbe = await prisma.$queryRawUnsafe('SELECT current_schema() AS schema');
+    assert.equal(schemaProbe[0]?.schema, schemaName, 'Prisma connections must resolve names inside the exact temporary schema.');
+    const appNameProbe = await prisma.$queryRawUnsafe('SELECT current_setting($1) AS application_name', 'application_name');
+    assert.equal(appNameProbe[0]?.application_name, applicationName(label));
+    testingModule = await Test.createTestingModule({
+      providers: [
+        AdminVendorApplicationsService,
+        { provide: PrismaService, useValue: prisma },
+      ],
+    }).compile();
+    runtime.service = testingModule.get(AdminVendorApplicationsService);
+    assert.strictEqual(runtime.service.prisma, prisma, 'Nest must inject the isolated Prisma client into the production service.');
+    activeAdminApprovalRuntimes.add(runtime);
+    return runtime;
+  } catch (error) {
+    await runtime.close().catch(() => undefined);
+    throw error;
+  }
+}
+
+async function closeAdminApprovalRuntimes() {
+  for (const runtime of [...activeAdminApprovalRuntimes]) {
+    try {
+      await runtime.close();
+    } catch (error) {
+      failedCases += 1;
+      reportSafeError(error, 'admin approval client shutdown');
+    }
+  }
+}
+
+async function createReviewFixture(client, label, displayName = 'Requested Shop') {
+  const applicantId = await createUser(client, `${label}-applicant`);
+  const reviewerId = await createAuthorizedReviewer(client, `${label}-reviewer`);
+  const applicationId = await createApplication(client, applicantId, { displayName });
+  return { applicantId, reviewerId, applicationId };
+}
+
+async function createAuthorizedReviewer(client, label) {
+  const reviewerId = await createUser(client, label);
+  const now = new Date();
+  await client.query(
+    `INSERT INTO "Role" ("id", "name", "description", "createdAt", "updatedAt")
+     VALUES ($1, 'ADMIN', 'Admin Vendor Application test reviewer', $2, $2)
+     ON CONFLICT ("name") DO NOTHING`,
+    [randomUUID(), now],
+  );
+  await client.query(
+    `INSERT INTO "Permission" ("id", "code", "description", "createdAt")
+     VALUES ($1, 'seller:approve', 'Admin Vendor Application test approval', $2)
+     ON CONFLICT ("code") DO NOTHING`,
+    [randomUUID(), now],
+  );
+  const [role, permission] = await Promise.all([
+    client.query('SELECT "id" FROM "Role" WHERE "name" = $1', ['ADMIN']),
+    client.query('SELECT "id" FROM "Permission" WHERE "code" = $1', ['seller:approve']),
+  ]);
+  assert.equal(role.rowCount, 1);
+  assert.equal(permission.rowCount, 1);
+  await client.query(
+    `INSERT INTO "RolePermission" ("roleId", "permissionId") VALUES ($1, $2)
+     ON CONFLICT ("roleId", "permissionId") DO NOTHING`,
+    [role.rows[0].id, permission.rows[0].id],
+  );
+  await client.query(
+    `INSERT INTO "UserRole" ("userId", "roleId") VALUES ($1, $2)
+     ON CONFLICT ("userId", "roleId") DO NOTHING`,
+    [reviewerId, role.rows[0].id],
+  );
+  return reviewerId;
+}
+
+async function readApplicationSnapshot(client, applicationId) {
+  const result = await client.query(
+    `SELECT "id", "applicantUserId", "businessName", "displayName", "businessType",
+            "registrationNumber", "contactEmail", "contactPhone", "websiteUrl",
+            "addressLine1", "addressLine2", "city", "region", "postalCode", "countryCode", "submittedAt"
+     FROM ${quoteIdentifier(schemaName)}."VendorApplication" WHERE "id" = $1`,
+    [applicationId],
+  );
+  return result.rows[0];
+}
+
+async function assertApprovalCommitted(client, fixture, expectedDisplayName) {
+  const application = await client.query(
+    `SELECT "status", "decisionByUserId", "decisionAt", "businessName", "displayName"
+     FROM ${quoteIdentifier(schemaName)}."VendorApplication" WHERE "id" = $1`,
+    [fixture.applicationId],
+  );
+  assert.equal(application.rowCount, 1);
+  assert.equal(application.rows[0].status, 'APPROVED');
+  assert.equal(application.rows[0].decisionByUserId, fixture.reviewerId);
+  assert.ok(application.rows[0].decisionAt instanceof Date);
+
+  const vendors = await client.query(
+    `SELECT "id", "sourceApplicationId", "businessName", "displayName", "businessType",
+            "registrationNumber", "contactEmail", "contactPhone", "websiteUrl", "addressLine1",
+            "addressLine2", "city", "region", "postalCode", "countryCode"
+     FROM ${quoteIdentifier(schemaName)}."Vendor" WHERE "sourceApplicationId" = $1`,
+    [fixture.applicationId],
+  );
+  assert.equal(vendors.rowCount, 1);
+  assert.equal(vendors.rows[0].sourceApplicationId, fixture.applicationId);
+  assert.equal(vendors.rows[0].displayName, expectedDisplayName);
+  assert.equal(vendors.rows[0].businessName, 'Test Business LLC');
+
+  const memberships = await client.query(
+    `SELECT "userId", "createdByUserId", "role", "status"
+     FROM ${quoteIdentifier(schemaName)}."VendorMembership" WHERE "vendorId" = $1`,
+    [vendors.rows[0].id],
+  );
+  assert.equal(memberships.rowCount, 1);
+  assert.deepEqual(memberships.rows[0], {
+    userId: fixture.applicantId,
+    createdByUserId: fixture.reviewerId,
+    role: 'OWNER',
+    status: 'ACTIVE',
+  });
+  return vendors.rows[0].id;
+}
+
+async function installApprovalFailureTrigger(client, { table, applicationId, applicantId, reviewerId }) {
+  const suffix = runId.slice(0, 12);
+  const functionName = `admin_approval_failure_${suffix}`;
+  const triggerName = `admin_approval_failure_${suffix}`;
+  const condition = table === 'Vendor'
+    ? `NEW."sourceApplicationId" = ${quoteLiteral(applicationId)}::uuid`
+    : `NEW."userId" = ${quoteLiteral(applicantId)}::uuid AND NEW."createdByUserId" = ${quoteLiteral(reviewerId)}::uuid`;
+  const qualifiedFunction = `${quoteIdentifier(schemaName)}.${quoteIdentifier(functionName)}`;
+
+  await client.query(
+    `CREATE FUNCTION ${qualifiedFunction}() RETURNS trigger LANGUAGE plpgsql AS $$
+     BEGIN
+       IF ${condition} THEN
+         RAISE EXCEPTION 'controlled admin approval test failure' USING ERRCODE = 'P0001';
+       END IF;
+       RETURN NEW;
+     END;
+     $$`,
+  );
+  try {
+    await client.query(
+      `CREATE TRIGGER ${quoteIdentifier(triggerName)} BEFORE INSERT ON ${quoteIdentifier(schemaName)}.${quoteIdentifier(table)}
+       FOR EACH ROW EXECUTE FUNCTION ${qualifiedFunction}()`,
+    );
+  } catch (error) {
+    await client.query(`DROP FUNCTION ${qualifiedFunction}() RESTRICT`).catch(() => undefined);
+    throw error;
+  }
+  return { table, functionName, triggerName };
+}
+
+async function dropApprovalFailureTrigger(client, names) {
+  const table = `${quoteIdentifier(schemaName)}.${quoteIdentifier(names.table)}`;
+  const fn = `${quoteIdentifier(schemaName)}.${quoteIdentifier(names.functionName)}`;
+  await client.query(`DROP TRIGGER ${quoteIdentifier(names.triggerName)} ON ${table} RESTRICT`);
+  await client.query(`DROP FUNCTION ${fn}() RESTRICT`);
+}
+
+async function assertNoApprovalGraph(client, applicationId) {
+  const app = await client.query(
+    `SELECT "status", "decisionByUserId", "decisionAt", "rejectionReason"
+     FROM ${quoteIdentifier(schemaName)}."VendorApplication" WHERE "id" = $1`,
+    [applicationId],
+  );
+  assert.equal(app.rowCount, 1);
+  assert.equal(app.rows[0].status, 'SUBMITTED');
+  assert.equal(app.rows[0].decisionByUserId, null);
+  assert.equal(app.rows[0].decisionAt, null);
+  assert.equal(app.rows[0].rejectionReason, null);
+  const graph = await client.query(
+    `SELECT count(*)::int AS count
+     FROM ${quoteIdentifier(schemaName)}."Vendor" v
+     LEFT JOIN ${quoteIdentifier(schemaName)}."VendorMembership" m ON m."vendorId" = v."id"
+     WHERE v."sourceApplicationId" = $1`,
+    [applicationId],
+  );
+  assert.equal(graph.rows[0].count, 0);
+}
+
+async function waitForBlockedApplicationApprovals(waiterLabels, blockerLabel) {
+  const waiterNames = waiterLabels.map(applicationName);
+  const blockerName = applicationName(blockerLabel);
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    throwIfStopping();
+    const result = await observer.query(
+      `WITH RECURSIVE blocking_chain(waiter_pid, blocker_pid) AS (
+         SELECT waiter.pid, blocking_pid.pid
+         FROM pg_stat_activity waiter
+         CROSS JOIN LATERAL unnest(pg_blocking_pids(waiter.pid)) AS blocking_pid(pid)
+         WHERE waiter.application_name = ANY($1::text[])
+         UNION
+         SELECT chain.waiter_pid, next_blocker.pid
+         FROM blocking_chain chain
+         CROSS JOIN LATERAL unnest(pg_blocking_pids(chain.blocker_pid)) AS next_blocker(pid)
+       )
+       SELECT count(DISTINCT waiter.application_name)::int AS count
+       FROM pg_stat_activity waiter
+       WHERE waiter.application_name = ANY($1::text[])
+         AND waiter.wait_event_type = 'Lock'
+         AND EXISTS (
+           SELECT 1 FROM blocking_chain chain
+           JOIN pg_stat_activity blocker ON blocker.pid = chain.blocker_pid
+           WHERE chain.waiter_pid = waiter.pid AND blocker.application_name = $2
+         )`,
+      [waiterNames, blockerName],
+    );
+    if (result.rows[0]?.count === waiterNames.length) return;
+    await delay(20, undefined, { signal: stopController.signal });
+  }
+  const snapshot = await observer.query(
+    `SELECT regexp_replace(waiter.application_name, '^cs-v-[a-f0-9]{32}-', '') AS waiter_label,
+            waiter.wait_event_type, waiter.wait_event,
+            ARRAY(
+              SELECT regexp_replace(blocker.application_name, '^cs-v-[a-f0-9]{32}-', '')
+              FROM unnest(pg_blocking_pids(waiter.pid)) AS blocker_pid(pid)
+              JOIN pg_stat_activity blocker ON blocker.pid = blocker_pid.pid
+            ) AS blocker_labels
+     FROM pg_stat_activity waiter
+     WHERE waiter.application_name = ANY($1::text[])
+     ORDER BY waiter.application_name`,
+    [waiterNames],
+  );
+  console.error(`Approval lock observation: ${JSON.stringify(snapshot.rows)}`);
+  throw new Error('Timed out waiting for both approval transactions to block on the application row.');
+}
+
+async function runAdminApprovalTests(databaseUrl) {
+  for (const displayName of ['Requested Shop', null]) {
+    await runCase(`production approval transaction commits snapshot and OWNER (displayName ${displayName === null ? 'null' : 'set'})`, async () => {
+      const client = await connectTestClient('admin-approval-fixture');
+      const runtime = await createAdminApprovalRuntime(databaseUrl, `admin-approval-${displayName === null ? 'null' : 'named'}`);
+      try {
+        const fixture = await createReviewFixture(client, `approve-${displayName === null ? 'null' : 'named'}`, displayName);
+        const before = await readApplicationSnapshot(client, fixture.applicationId);
+        const result = await runtime.service.approve(fixture.applicationId, fixture.reviewerId);
+        const after = await readApplicationSnapshot(client, fixture.applicationId);
+        assert.deepEqual(after, before);
+        assert.equal(result.application.status, 'APPROVED');
+        const vendorId = await assertApprovalCommitted(client, fixture, displayName);
+        assert.equal(result.vendorId, vendorId);
+      } finally {
+        await runtime.close();
+        releaseTestClient(client);
+      }
+    });
+  }
+
+  await runCase('production approval rolls back all writes when Vendor insertion fails', async () => {
+    const client = await connectTestClient('admin-vendor-failure-fixture');
+    const runtime = await createAdminApprovalRuntime(databaseUrl, 'admin-vendor-failure');
+    let failureTrigger;
+    try {
+      const fixture = await createReviewFixture(client, 'vendor-failure');
+      failureTrigger = await installApprovalFailureTrigger(client, { table: 'Vendor', ...fixture });
+      await assert.rejects(
+        runtime.service.approve(fixture.applicationId, fixture.reviewerId),
+        (error) => error?.name?.startsWith('PrismaClient') === true,
+      );
+      await assertNoApprovalGraph(client, fixture.applicationId);
+    } finally {
+      if (failureTrigger) await dropApprovalFailureTrigger(client, failureTrigger);
+      await runtime.close();
+      releaseTestClient(client);
+    }
+  });
+
+  await runCase('production approval rolls back application and Vendor when OWNER insertion fails', async () => {
+    const client = await connectTestClient('admin-owner-failure-fixture');
+    const runtime = await createAdminApprovalRuntime(databaseUrl, 'admin-owner-failure');
+    let failureTrigger;
+    try {
+      const fixture = await createReviewFixture(client, 'owner-failure');
+      failureTrigger = await installApprovalFailureTrigger(client, { table: 'VendorMembership', ...fixture });
+      await assert.rejects(
+        runtime.service.approve(fixture.applicationId, fixture.reviewerId),
+        (error) => error?.name?.startsWith('PrismaClient') === true,
+      );
+      await assertNoApprovalGraph(client, fixture.applicationId);
+    } finally {
+      if (failureTrigger) await dropApprovalFailureTrigger(client, failureTrigger);
+      await runtime.close();
+      releaseTestClient(client);
+    }
+  });
+
+  await runCase('two production approval transactions serialize on one submitted application', async () => {
+    const fixtureClient = await connectTestClient('admin-concurrent-fixture');
+    const coordinator = await connectTestClient('admin-coord');
+    const firstRuntime = await createAdminApprovalRuntime(databaseUrl, 'admin-approval-a');
+    const secondRuntime = await createAdminApprovalRuntime(databaseUrl, 'admin-approval-b');
+    let coordinatorOpen = false;
+    let approvalPromises;
+    try {
+      const fixture = await createReviewFixture(fixtureClient, 'concurrent-approval');
+      const secondReviewerId = await createAuthorizedReviewer(fixtureClient, 'concurrent-reviewer-two');
+      const expectedApplicationNames = ['admin-approval-a', 'admin-approval-b'].map(applicationName).sort();
+      const visibleApplicationNames = await observer.query(
+        'SELECT application_name FROM pg_stat_activity WHERE application_name = ANY($1::text[]) ORDER BY application_name',
+        [expectedApplicationNames],
+      );
+      if (visibleApplicationNames.rows.length !== expectedApplicationNames.length) {
+        throw new Error('Both approval connections were not visible under their run-specific application names.');
+      }
+      const pids = await Promise.all([
+        firstRuntime.prisma.$queryRawUnsafe('SELECT pg_backend_pid() AS pid'),
+        secondRuntime.prisma.$queryRawUnsafe('SELECT pg_backend_pid() AS pid'),
+      ]);
+      assert.notEqual(pids[0][0].pid, pids[1][0].pid);
+
+      await begin(coordinator, 'READ COMMITTED');
+      coordinatorOpen = true;
+      await coordinator.query(`SELECT "id" FROM "VendorApplication" WHERE "id" = $1 FOR UPDATE`, [fixture.applicationId]);
+
+      const barrier = makeBarrier(2);
+      approvalPromises = [
+        Promise.resolve()
+          .then(async () => { await barrier(); return firstRuntime.service.approve(fixture.applicationId, fixture.reviewerId); })
+          .then((value) => ({ status: 'fulfilled', value }), (reason) => ({ status: 'rejected', reason })),
+        Promise.resolve()
+          .then(async () => { await barrier(); return secondRuntime.service.approve(fixture.applicationId, secondReviewerId); })
+          .then((value) => ({ status: 'fulfilled', value }), (reason) => ({ status: 'rejected', reason })),
+      ];
+      await waitForBlockedApplicationApprovals(['admin-approval-a', 'admin-approval-b'], 'admin-coord');
+      await commit(coordinator);
+      coordinatorOpen = false;
+
+      const outcomes = await Promise.all(approvalPromises);
+      assert.equal(outcomes.filter((outcome) => outcome.status === 'fulfilled').length, 1);
+      const rejected = outcomes.filter((outcome) => outcome.status === 'rejected');
+      assert.equal(rejected.length, 1);
+      assert.equal(rejected[0].reason?.getStatus?.(), 409);
+
+      const app = await fixtureClient.query(
+        `SELECT "status", "decisionByUserId", "decisionAt" FROM "VendorApplication" WHERE "id" = $1`,
+        [fixture.applicationId],
+      );
+      assert.equal(app.rows[0].status, 'APPROVED');
+      assert.ok(app.rows[0].decisionAt instanceof Date);
+      const graph = await fixtureClient.query(
+        `SELECT count(DISTINCT v."id")::int AS vendors, count(m."id")::int AS memberships
+         FROM ${quoteIdentifier(schemaName)}."Vendor" v
+         LEFT JOIN ${quoteIdentifier(schemaName)}."VendorMembership" m ON m."vendorId" = v."id"
+         WHERE v."sourceApplicationId" = $1`,
+        [fixture.applicationId],
+      );
+      assert.deepEqual(graph.rows[0], { vendors: 1, memberships: 1 });
+    } finally {
+      if (coordinatorOpen) await rollbackTestClient(coordinator, 'Admin approval concurrency coordinator rollback');
+      if (approvalPromises) await Promise.all(approvalPromises);
+      await firstRuntime.close();
+      await secondRuntime.close();
+      releaseTestClient(coordinator);
+      releaseTestClient(fixtureClient);
+    }
+  });
+
+  await runCase('production rejection records decision without creating Vendor or membership', async () => {
+    const client = await connectTestClient('admin-rejection-fixture');
+    const runtime = await createAdminApprovalRuntime(databaseUrl, 'admin-rejection');
+    try {
+      const fixture = await createReviewFixture(client, 'rejection');
+      const result = await runtime.service.reject(fixture.applicationId, fixture.reviewerId, 'Insufficient documentation');
+      assert.equal(result.status, 'REJECTED');
+      const row = await client.query(
+        `SELECT "status", "decisionByUserId", "decisionAt", "rejectionReason"
+         FROM "VendorApplication" WHERE "id" = $1`,
+        [fixture.applicationId],
+      );
+      assert.equal(row.rows[0].status, 'REJECTED');
+      assert.equal(row.rows[0].decisionByUserId, fixture.reviewerId);
+      assert.ok(row.rows[0].decisionAt instanceof Date);
+      assert.equal(row.rows[0].rejectionReason, 'Insufficient documentation');
+      await assertNoVendorOrMembership(client, fixture.applicationId);
+    } finally {
+      await runtime.close();
+      releaseTestClient(client);
+    }
+  });
+
+  await runCase('rejected application history cannot be approved and creates no Vendor', async () => {
+    const client = await connectTestClient('admin-rejected-fixture');
+    const runtime = await createAdminApprovalRuntime(databaseUrl, 'admin-rejected');
+    try {
+      const fixture = await createReviewFixture(client, 'already-rejected');
+      await runtime.service.reject(fixture.applicationId, fixture.reviewerId, 'Not eligible');
+      await assert.rejects(runtime.service.approve(fixture.applicationId, fixture.reviewerId), (error) => error?.getStatus?.() === 409);
+      const row = await client.query(`SELECT "status" FROM "VendorApplication" WHERE "id" = $1`, [fixture.applicationId]);
+      assert.equal(row.rows[0].status, 'REJECTED');
+      await assertNoVendorOrMembership(client, fixture.applicationId);
+    } finally {
+      await runtime.close();
+      releaseTestClient(client);
+    }
+  });
+}
+
+async function assertNoVendorOrMembership(client, applicationId) {
+  const result = await client.query(
+    `SELECT count(DISTINCT v."id")::int AS vendors, count(m."id")::int AS memberships
+     FROM ${quoteIdentifier(schemaName)}."VendorApplication" a
+     LEFT JOIN ${quoteIdentifier(schemaName)}."Vendor" v ON v."sourceApplicationId" = a."id"
+     LEFT JOIN ${quoteIdentifier(schemaName)}."VendorMembership" m ON m."vendorId" = v."id"
+     WHERE a."id" = $1`,
+    [applicationId],
+  );
+  assert.deepEqual(result.rows[0], { vendors: 0, memberships: 0 });
+}
+
+function quoteLiteral(value) {
+  return `'${String(value).replaceAll("'", "''")}'`;
+}
+
 async function applyMigration(admin, sql, quotedSchema) {
   let transactionOpen = false;
   try {
@@ -1115,7 +1592,7 @@ async function assertNoExternalDependencies(client, schemaOid) {
 }
 
 async function dropGeneratedSchemaSafely(client) {
-  const expectedName = cleanupOnly ? recordedCleanupSchema : `commercescale_vendor_test_${runId}`;
+  const expectedName = cleanupOnly ? recordedCleanupSchema : explicitCleanupSchema ?? `commercescale_vendor_test_${runId}`;
   if (!schemaCreated || schemaName !== expectedName || !/^commercescale_vendor_test_[a-f0-9]{32}$/.test(schemaName)) {
     assertCleanupSchemaOwnership({ schemaCreated, schemaName, expectedName, ownerMatches: false });
   }
@@ -1194,6 +1671,43 @@ async function runRecordedSchemaCleanup(databaseUrl) {
   } catch (error) {
     reportSafeError(error, 'cleanup');
     console.error('Recorded temporary Vendor test schema cleanup failed; credentials and connection details were suppressed.');
+    return false;
+  } finally {
+    client?.release();
+    await cleanupPool?.end().catch(() => undefined);
+  }
+}
+
+async function runExplicitSchemaCleanup(databaseUrl, requestedSchema) {
+  let cleanupPool;
+  let client;
+  try {
+    if (!/^commercescale_vendor_test_[a-f0-9]{32}$/.test(requestedSchema)) {
+      throw new Error('Refusing cleanup because the requested schema name is not an exact generated harness name.');
+    }
+    cleanupPool = new Pool({
+      connectionString: databaseUrl,
+      max: 1,
+      application_name: applicationName('cleanup-exact'),
+      connectionTimeoutMillis: 10_000,
+      query_timeout: 20_000,
+      statement_timeout: 20_000,
+    });
+    client = await cleanupPool.connect();
+    await setupInitialSession(client);
+    schemaName = requestedSchema;
+    schemaCreated = true;
+    markerCreated = true;
+    currentPhase = 'cleanup';
+    await client.query("SET statement_timeout = '20000ms'");
+    await client.query("SET lock_timeout = '15000ms'");
+    await client.query('SELECT set_config($1, $2, false)', ['application_name', applicationName('cleanup')]);
+    await dropGeneratedSchemaSafely(client);
+    console.log('Exact generated Vendor test schema cleaned with owner, marker, dependency, and RESTRICT checks.');
+    return true;
+  } catch (error) {
+    reportSafeError(error, 'cleanup');
+    console.error('Exact Vendor test schema cleanup failed; credentials and connection details were suppressed.');
     return false;
   } finally {
     client?.release();
@@ -1306,6 +1820,7 @@ async function runPreflightInspectionOnly(databaseUrl) {
     publicIndexes: 'UNKNOWN',
     databaseName: 'UNKNOWN',
     connectionIdentity: 'UNKNOWN',
+    harnessSchemaDetails: [],
   };
 
   try {
@@ -1360,6 +1875,28 @@ async function runPreflightInspectionOnly(databaseUrl) {
       ['commercescale_vendor_test_'],
     );
     result.harnessSchemas = harnessSchemas.rows[0]?.count ?? 'UNKNOWN';
+
+    currentOperation = 'inspect_harness_schema_details';
+    const harnessSchemaRows = await client.query(
+      `SELECT n.nspname AS name, r.rolname AS owner, n.oid,
+              (SELECT count(*)::int FROM pg_class c WHERE c.relnamespace = n.oid) AS object_count,
+              EXISTS (SELECT 1 FROM pg_class c WHERE c.relnamespace = n.oid AND c.relname = $2 AND c.relkind IN ('r', 'p')) AS has_marker_table
+       FROM pg_namespace n
+       LEFT JOIN pg_roles r ON r.oid = n.nspowner
+       WHERE left(n.nspname, length($1)) = $1
+       ORDER BY n.nspname`,
+      ['commercescale_vendor_test_', markerTable],
+    );
+    for (const row of harnessSchemaRows.rows) {
+      let marker = 'MISSING';
+      if (row.has_marker_table) {
+        const markerResult = await client.query(
+          `SELECT "marker" FROM ${quoteIdentifier(row.name)}.${quoteIdentifier(markerTable)}`,
+        );
+        marker = markerResult.rows.length === 1 ? markerResult.rows[0].marker : 'INVALID_ROW_COUNT';
+      }
+      result.harnessSchemaDetails.push({ name: row.name, owner: row.owner, objectCount: row.object_count, marker });
+    }
 
     currentOperation = 'inspect_application_schemas';
     const applicationSchemas = await client.query(
@@ -1435,6 +1972,7 @@ async function runPreflightInspectionOnly(databaseUrl) {
 
   console.log(`Advisory lock: ${result.advisoryLock}`);
   console.log(`Harness-prefixed schemas: ${result.harnessSchemas}`);
+  console.log(`Harness schema details: ${JSON.stringify(result.harnessSchemaDetails)}`);
   console.log(`Approved provider schema: ${result.providerSchema ?? 'UNKNOWN'}`);
   console.log(`Non-system application schemas: ${result.applicationSchemas}`);
   console.log(`Public application objects (preflight relkind set): ${result.publicObjects}`);
@@ -1498,6 +2036,14 @@ async function main() {
 
   if (cleanupOnly) {
     const succeeded = await runRecordedSchemaCleanup(databaseUrl);
+    process.exitCode = succeeded ? 0 : 1;
+    process.off('SIGINT', handleSigint);
+    process.off('SIGTERM', handleSigterm);
+    return;
+  }
+
+  if (explicitCleanupSchema) {
+    const succeeded = await runExplicitSchemaCleanup(databaseUrl, explicitCleanupSchema);
     process.exitCode = succeeded ? 0 : 1;
     process.off('SIGINT', handleSigint);
     process.off('SIGTERM', handleSigterm);
@@ -1614,7 +2160,8 @@ async function main() {
     await observer.query('SELECT set_config($1, $2, false)', ['application_name', applicationName('observer')]);
     console.log('Pinned target accepted; isolated temporary schema initialized.');
     currentPhase = 'test execution';
-    await runTests();
+    if (adminApprovalOnly) await runAdminApprovalTests(databaseUrl);
+    else await runTests();
   } catch (error) {
     failedCases += 1;
     reportSafeError(error, currentPhase, currentMigrationBasename);
@@ -1623,6 +2170,7 @@ async function main() {
       : 'Vendor PostgreSQL harness failed; database credentials and connection details were suppressed.');
   } finally {
     currentPhase = 'cleanup';
+    await closeAdminApprovalRuntimes();
     await rollbackAndReleaseTestClients('Harness shutdown cleanup');
     observer?.release();
     if (admin && !destroyedClients.has(admin)) {
@@ -1668,7 +2216,9 @@ async function main() {
     console.error(`${failedCases} Vendor PostgreSQL test case(s) failed.`);
     if (!stopRequested) process.exitCode = 1;
   } else if (!stopRequested) {
-    console.log('All Vendor & Store PostgreSQL integrity tests passed.');
+    console.log(adminApprovalOnly
+      ? 'All Admin Vendor Application PostgreSQL approval tests passed.'
+      : 'All Vendor & Store PostgreSQL integrity tests passed.');
   }
 }
 

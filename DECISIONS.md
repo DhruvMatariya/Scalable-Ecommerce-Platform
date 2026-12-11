@@ -98,7 +98,7 @@ This is an ADR-style record of decisions visible in the repository or supplied p
 - **Decision:** Preserve User, Seller role/capability, Vendor, and Store as distinct concepts. Represent Vendor application, business, membership, and Store separately. Do not use the global SELLER role as proof of resource ownership.
 - **Alternatives:** Treat a User with the SELLER role as the business; attach a single Store directly to a User.
 - **Trade-offs:** Separate entities support multiple staff members and multiple Vendor memberships per User, but require scoped membership checks and lifecycle rules. The initial design intentionally limits each Vendor to one Store.
-- **Current status:** Approved persistence design is in Prisma schema and deployed to development. Runtime onboarding and scoped authorization are not implemented.
+- **Current status:** The persistence design is deployed. Applicant self-service and admin review are implemented; scoped membership authorization remains pending.
 - **Record type:** Approved in Phase 2 design discussion; this ADR entry is recorded now and was not a pre-existing formal ADR.
 
 ## ADR-012: Postpone production email provider integration
@@ -134,7 +134,7 @@ This is an ADR-style record of decisions visible in the repository or supplied p
 - **Decision:** Use a partial unique index for `SUBMITTED` applications; unique foreign keys for Vendor source application and one Store per Vendor; CHECK constraints for decision metadata and canonical Store slugs; and deferred PostgreSQL constraint triggers for approved-application/Vendor pairing and active-owner existence. Protect application and domain history from physical deletion and preserve submitted application fields separately from mutable Vendor profile fields.
 - **Alternatives:** Enforce these rules only in Nest services; use ordinary unique constraints that prevent reapplication; use a singleton owner constraint.
 - **Trade-offs:** Database enforcement protects against concurrent or bypass writes, but custom SQL triggers are outside the Prisma schema and require manual review in future migrations. The deferred owner trigger makes Vendor creation and initial OWNER membership a single-transaction requirement. Multiple active OWNERs remain allowed.
-- **Current status:** Base and hardening SQL are present in generated, manually reviewed migrations, neither applied by this work. Prisma 7.10.1 validation/generation and application build passed; the PostgreSQL trigger behavior has not been executed against a database.
+- **Current status:** Base and hardening SQL are applied to development. The disposable PostgreSQL suite passed 18 integrity tests, and deployment catalog checks confirmed the triggers and constraints.
 - **Record type:** Approved Phase 2.1A database design and implementation; no earlier formal ADR existed.
 
 ## ADR-016: Serialize Vendor membership invariants with a versioned guard row
@@ -149,19 +149,19 @@ This is an ADR-style record of decisions visible in the repository or supplied p
 ## ADR-017: Keep requested and current Vendor display names separate
 
 - **Context:** The applicant's proposed public name is an application snapshot; the Vendor's display name is a mutable business profile field.
-- **Decision:** Capture an optional `displayName` on `VendorApplication` and a separate optional mutable `displayName` on `Vendor`. The schema does not prescribe a fallback or approval-copy rule; future approval behavior must define it.
+- **Decision:** Capture an optional `displayName` on `VendorApplication` and a separate optional mutable `displayName` on `Vendor`. On approval, copy the application value directly to the Vendor; if it is null, Vendor `displayName` is null. Never fall back to `businessName`. Keep the original application snapshot unchanged.
 - **Alternatives:** Store only `businessName`; use application display name as the permanent Vendor value.
-- **Trade-offs:** Preserves what the applicant requested while allowing the approved Vendor profile to change. An unset display name requires a presentation/fallback decision in the future application layer.
-- **Current status:** Both fields are in schema and deployed to development by the additive migration.
-- **Record type:** Approved implementation choice; this ADR entry is recorded now.
+- **Trade-offs:** Preserves what the applicant requested while allowing the approved Vendor profile to change. Presentational fallback behavior remains a separate concern and is not persisted into Vendor `displayName`.
+- **Current status:** Both fields are deployed; Admin review copies the requested value, including null, without changing the application snapshot.
+- **Record type:** Approved implementation choice, resolved by the user on 2026-12-11.
 
 ## ADR-018: Reviewer ADMIN authorization remains in the application layer
 
 - **Context:** `decisionByUserId` is a User foreign key and cannot by itself prove that the reviewer has ADMIN privileges.
-- **Decision:** Preserve reviewer authorization as a future application-layer check using current RBAC data. The migration records a reviewer and blocks self-review but does not encode the ADMIN role in a cross-table trigger.
+- **Decision:** Enforce reviewer authorization in the application layer using current RBAC data. The migration records a reviewer and blocks self-review but does not encode the ADMIN role in a cross-table trigger.
 - **Alternatives:** Add role-dependent database triggers; rely on the foreign key alone.
 - **Trade-offs:** Keeps RBAC enforcement in the existing Nest authorization boundary, but review services must explicitly require ADMIN and tests must cover unauthorized reviewers.
-- **Current status:** No reviewer service or endpoint exists; this remains pending implementation.
+- **Current status:** Admin review requires both the `ADMIN` role and `seller:approve` permission. A read-only query verified the permission is present and assigned to ADMIN in the CommerceScale development database. Reviewer identity comes only from the authenticated session. Self-review is denied in the service as well as prohibited by the database check.
 - **Record type:** Explicitly approved boundary for this phase.
 
 ## ADR-019: Isolate Vendor/PostgreSQL integration tests in a pinned disposable target

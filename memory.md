@@ -352,3 +352,70 @@ Review the new Vendor Application API diff and proceed to separately scoped Admi
 ## Open questions
 
 No open implementation blockers for the approved self-service scope.
+
+---
+
+# Memory — Admin Vendor Application Review
+
+Last updated: 2026-12-11
+
+## What was built
+
+Added `src/modules/admin/vendor-applications/` with status-filtered cursor listing, safe application details, approve and reject actions. Registered the module in `AppModule`. Updated `ARCHITECTURE.md`, `IMPLEMENTATION_STATUS.md`, `DECISIONS.md`, and `ENGINEERING_JOURNAL.md`.
+
+## Decisions made
+
+- Routes require both `ADMIN` and `seller:approve`. A read-only query verified the permission exists and is assigned to ADMIN in the CommerceScale development resource.
+- ADR-017 resolution: copy `VendorApplication.displayName` directly to `Vendor.displayName`, preserving null and never falling back to `businessName`; the application snapshot stays unchanged.
+- Approval conditionally claims only a `SUBMITTED` application and performs its metadata update, Vendor creation, and applicant ACTIVE OWNER membership creation in one default-isolation Prisma transaction. Membership creator is recorded as the reviewer. No Store or SELLER role is created.
+- Rejection uses a conditional update, records reviewer/time/non-empty reason, and preserves history.
+
+## Problems solved
+
+- Used the existing permission guard in addition to ADMIN role authorization. List/detail projections select only applicant fields needed for review and no authentication/session data.
+- Mock transaction tests cover concurrent claims and rollback if Vendor or membership creation fails.
+
+## Current state
+
+Focused admin tests passed 17/17; `npm test` passed 81/81 across 21 files. Build, lint, Prisma validation, and `git diff --check` passed. The only database operation was a read-only permission lookup; no migration or data write occurred.
+
+## Next session starts with
+
+Review the Admin review diff. Vendor membership management, Store APIs, notifications, and application withdrawal remain out of scope.
+
+## Open questions
+
+None for the approved Admin review scope.
+
+---
+
+# Memory — Real PostgreSQL Admin Approval Verification
+
+Last updated: 2026-12-11
+
+## What was built
+
+Extended `scripts/test-vendor-postgres.mjs` with a focused Admin approval mode and added `npm run test:vendor-admin-postgres`. It loads the production `AdminVendorApplicationsService` through a Nest testing module, injects a real Prisma Client/PrismaPg adapter, and runs all cases in the existing pinned disposable harness's marked temporary schema. Updated `IMPLEMENTATION_STATUS.md`, `ENGINEERING_JOURNAL.md`, and `ARCHITECTURE.md` with verified coverage and limits.
+
+## Decisions made
+
+- Kept the existing target fingerprint, independent test-resource verification, actual checked-in migration SQL, schema marker/owner/dependency checks, and RESTRICT-only cleanup. Prisma connections set and verify the exact temporary schema search path.
+- No Prisma schema or migration SQL changes were made. No development or production database was used.
+- The regular Vitest service/route suite remains mocked for persistence. The new PostgreSQL suite exercises the actual production service transaction; it does not boot the HTTP server or rerun global authorization guards.
+
+## Problems solved
+
+- Supplied legacy Nest constructor metadata in the tsx runner and asserted that Nest injected the isolated Prisma Client.
+- Confirmed Prisma connections resolve the generated temporary schema. Fixed the concurrent test's blocker-chain observer to recognize both a direct lock waiter and the waiter queued behind it.
+
+## Current state
+
+All 7 focused PostgreSQL cases passed: commit, exact nullable display-name copy with immutable application snapshot, Vendor and membership failure rollback, concurrent approval with one winner/one 409, approval-after-rejection conflict, and rejection without Vendor creation. The concurrency test saw exactly one Vendor and one ACTIVE OWNER membership. Cleanup completed with RESTRICT-only drops; a read-only preflight then showed zero harness schemas, `ppg` still owned by its provider role, and no public objects. Build, lint, Prisma validation, and the full Vitest suite (81/81 across 21 files) passed; harness syntax and diff checks passed. The previous 18-case Vendor/Store suite was not rerun.
+
+## Next session starts with
+
+Review the focused runner and docs diff. Do not begin Vendor Membership APIs until this PostgreSQL approval verification has been reviewed; no remaining test blocker is known.
+
+## Open questions
+
+None for this verification scope.

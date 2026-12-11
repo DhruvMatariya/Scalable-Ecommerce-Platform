@@ -9,7 +9,16 @@
 - **Verification:** Build, lint, Prisma validation, and `git diff --check` passed. No database was accessed or changed.
 - **Scope:** No Prisma schema, migration, or database changes. Admin review, withdrawal, Vendor Membership, and Store APIs remain out of scope.
 
-This journal summarizes implementation history from the repository and `memory.md` handoff notes. **Historical** means a result or event was recorded in those notes; it was not freshly reproduced while writing this document. No tests or database commands were run for this documentation task.
+## Admin Vendor Application review — 2026-12-11
+
+- **Implemented:** Added `AdminVendorApplicationsModule` under `src/modules/admin/vendor-applications/` with paginated/status-filtered queue, safe detail projection, atomic approval, and conditional rejection. Registered it in `AppModule`.
+- **Authorization:** Routes require both `ADMIN` and `seller:approve`. A read-only query against the CommerceScale development resource confirmed that the permission exists and is assigned to ADMIN. Reviewer identity is always taken from `@CurrentUser()`.
+- **Approval:** A conditional status update claims only `SUBMITTED` applications. One Prisma transaction updates decision fields, creates a Vendor copied from the application, and creates the applicant's ACTIVE OWNER membership with the reviewer recorded as creator. Deferred database constraints check the Vendor and active owner at commit. No Store or Seller role is created.
+- **Display name resolution:** Per the user's approved resolution of ADR-017, Vendor `displayName` directly copies application `displayName`, including null, with no `businessName` fallback. Submitted application fields remain unchanged.
+- **Rejection:** Conditional update records reviewer, decision time, and a trimmed required reason; decided applications return 409 and history remains.
+- **Verification:** Focused admin tests passed 17/17; full `npm test` passed 81/81 across 21 files. Build, lint, Prisma validation, and `git diff --check` passed. No migrations were run and no database data was changed.
+
+This journal summarizes implementation history from the repository and handoff notes. **Historical** means a result or event was recorded at an earlier checkpoint; each dated implementation section records its own verification scope.
 
 ## Project foundation — historical handoff
 
@@ -158,3 +167,12 @@ This journal summarizes implementation history from the repository and `memory.m
 - **Deployment:** `prisma migrate deploy` applied `20261210120000_add_email_verification_tokens`, `20261211120000_add_vendor_store_domain`, and `20261211130000_harden_vendor_store_integrity` in order. Final `prisma migrate status` exited 0 and reported the schema up to date.
 - **Post-deployment verification:** The Console ledger has all four migrations finished and no rollback timestamps. Catalog queries found VendorApplication, Vendor, VendorMembership, and Store, validated CHECK/foreign-key constraints, and all custom triggers enabled.
 - **Application checks:** Prisma validation and generation passed (Client 7.10.1), build and lint passed, and `npm test` passed 52/52 after rerunning with loopback permission. No disposable test resource was targeted by deployment.
+
+## Admin Vendor Approval PostgreSQL verification — 2026-12-11
+
+- **Implemented:** Added the focused `npm run test:vendor-admin-postgres` command to the existing disposable Vendor harness. It dynamically imports the production `AdminVendorApplicationsService`, creates a Nest testing module, injects a real generated Prisma Client/PrismaPg adapter, and pins Prisma connections to the exact marked temporary schema. The harness's reviewed URL fingerprint, target preflight, migration SQL, owner/marker/dependency checks, and RESTRICT-only cleanup remain active.
+- **Coverage:** Seven real PostgreSQL cases pass: approval commit and decision metadata; `displayName` copy including null without fallback and unchanged application snapshot; transaction rollback after controlled Vendor insert failure; transaction rollback after controlled OWNER membership insert failure; two independent reviewers concurrently approving one application; approval after rejection; and rejection metadata/history without Vendor or membership creation. Review fixtures carry ADMIN and `seller:approve` in the database.
+- **Concurrency observation:** Both approval transactions were observed waiting in PostgreSQL's lock graph (one queued behind the other, with the first waiting behind the test coordinator). Releasing the coordinator produced one committed approval and one 409 conflict, with exactly one Vendor and one ACTIVE OWNER membership. No application transaction changes or retry logic were needed.
+- **Implementation detail:** `tsx` does not emit legacy decorator parameter metadata, so the harness supplies the service constructor token metadata at runtime and asserts Nest injected the exact isolated Prisma client. The PostgreSQL pool sets its session search path to the run-specific schema and verifies `current_schema()` before the service is called.
+- **Verification:** Focused suite **7/7 passed** and reported successful temporary-schema cleanup with RESTRICT-only drops. `npm run build`, `npm run lint`, `npx prisma validate`, `npm test` (**81/81 tests across 21 files**), `node --check scripts/test-vendor-postgres.mjs`, and `git diff --check` passed. The existing 18-test Vendor/Store integrity suite was not rerun.
+- **Scope and limitations:** Real PostgreSQL coverage invokes the production service, not the HTTP controller or global guards. Existing route tests verify authorization using mocked persistence. No Prisma schema or migration SQL changed; no development or production database was accessed.

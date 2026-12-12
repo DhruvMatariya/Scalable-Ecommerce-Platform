@@ -419,3 +419,37 @@ Review the focused runner and docs diff. Do not begin Vendor Membership APIs unt
 ## Open questions
 
 None for this verification scope.
+
+---
+
+# Memory — Vendor Membership APIs (Phase 3)
+
+Last updated: 2026-12-12
+
+## What was built
+
+Added `src/modules/vendor-memberships/` with the Vendor Membership controller, service, database-backed `VendorAuthorizationService`, DTOs, unit tests, and JWT/session-guard route tests. Registered `VendorMembershipsModule` in `src/app.module.ts`. Implemented paginated Vendor members and current-user membership reads, existing-user add, role changes, suspend/reactivate, soft removal, and atomic ownership transfer. Extended `scripts/test-vendor-postgres.mjs` with `--membership-only` and added `npm run test:vendor-memberships-postgres`. Updated `IMPLEMENTATION_STATUS.md`, `ARCHITECTURE.md`, `DECISIONS.md`, and `ENGINEERING_JOURNAL.md`.
+
+## Decisions made
+
+- Vendor authorization reads current membership state from PostgreSQL. Mutations update the Vendor `membershipInvariantVersion` guard before rechecking actor and target state in a transaction.
+- OWNER/MANAGER/STAFF policy, self-removal, email privacy, ADMIN read-only access, active and verified user eligibility, Vendor lifecycle restrictions, and explicit confirmation to restore a removed OWNER follow the approved Phase 3 policy.
+- Ownership transfer promotes an eligible active successor and demotes the caller atomically. Existing deferred PostgreSQL triggers remain the final active-OWNER protection; no schema or migration SQL changed.
+- Retry complete transactions only for serialization/deadlock errors, bounded to three attempts. No invitations, event log, or global SELLER role grant was added.
+
+## Problems solved
+
+- The production PostgreSQL harness required short connection application names and broad guard-column matching to observe the Prisma guard update. Concurrent tests now use separate clients, barriers, and observed lock waits.
+- An interrupted earlier harness run left a marked temporary schema. It was reconciled through the exact-schema verification and RESTRICT-only cleanup path; the final read-only preflight confirmed zero leftover harness schemas and a free advisory lock.
+
+## Current state
+
+Focused membership tests passed 28/28. The full Vitest suite passed 109/109 across 24 files. Build, lint, Prisma validation, harness syntax, and `git diff --check` passed. The actual production membership service passed 18/18 cases against the fingerprint-pinned disposable PostgreSQL resource, followed by verified RESTRICT-only cleanup. No development or production database was accessed. `VendorMembership.createdByUserId` records initial creator only; there is no actor-attributed event history. Store APIs and invitations remain out of scope.
+
+## Next session starts with
+
+Review the Vendor Membership API diff and the new membership PostgreSQL harness mode. The Phase 3 implementation and requested verification are complete; Store runtime APIs remain future work.
+
+## Open questions
+
+None for the approved Phase 3 membership scope.

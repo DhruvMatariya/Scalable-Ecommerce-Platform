@@ -15,7 +15,8 @@ This status reflects the repository after the 2026-12-11 development migration d
 | Vendor & Store PostgreSQL test harness | Implemented; 18 integrity tests passed | Disposable target used a generated schema and RESTRICT-only cleanup |
 | Vendor application self-service | Implemented and tested | Submission and applicant-scoped cursor history/detail |
 | Admin Vendor Application review | Implemented and tested | ADMIN plus `seller:approve` protected list/detail, approval, and rejection |
-| Vendor membership management and Store runtime behavior | Not implemented | Only approval-created initial OWNER membership exists |
+| Vendor membership management | Implemented; production PostgreSQL service suite passed | Vendor-scoped reads and mutations, soft removal, and atomic ownership transfer |
+| Store runtime behavior | Not implemented | Schema supports one Store per Vendor; no Store APIs |
 | Catalog, Order, Payment | Not implemented | Future marketplace domains |
 | Production email | Not implemented | Provider integration intentionally postponed |
 | Microservices | Planned only | Current code is a modular monolith |
@@ -31,6 +32,7 @@ This status reflects the repository after the 2026-12-11 development migration d
 - **Vendor applications:** Authenticated submission, cursor-paginated applicant history, and applicant-scoped detail reads. Submission uses the partial unique index as the concurrency authority and exposes only the submitted business snapshot.
 - **Admin Vendor Applications:** `seller:approve` and ADMIN guarded review queue/details, conditional rejection, and atomic approval that creates a Vendor and initial ACTIVE OWNER membership.
 - **Vendor & Store persistence:** Four models and five enums, with immutable typed application snapshots, separate optional requested/current display names, a restrictive optional membership creator, and a per-Vendor invariant version. Database protections are deployed in reviewed additive migrations.
+- **Vendor memberships:** Cursor-paginated member and current-user reads; existing-user add; role change; suspend/reactivate; soft removal; and atomic ownership transfer. Mutations authorize against current Vendor membership state inside a transaction after updating the Vendor invariant guard.
 
 Project handoff notes include prior verification history. Current Vendor Application implementation checks are recorded below and in the Engineering Journal.
 
@@ -45,11 +47,21 @@ Project handoff notes include prior verification history. Current Vendor Applica
 ### Authorization and security
 
 - `SELLER`, seller permissions, and `seller:approve` exist in the RBAC seed. Admin review checks `seller:approve`; there is still no workflow to grant Seller access or enforce seller permissions against Vendor/Store resources. The schema does not assign roles.
-- `VendorMembership` exists in the schema, but no runtime service/guard uses membership status for authorization.
+- Vendor-scoped authorization uses current `VendorMembership` status and role; global SELLER is not proof of Vendor access. Global ADMIN has read-only oversight and cannot mutate memberships.
 - Vendor application self-service does not implement withdrawal or snapshot editing. Admin approval creates a Vendor and initial membership only; it does not grant `SELLER`. Future resource access must use VendorMembership.
 - Admin review does not implement withdrawal, email notification, Vendor profile editing, membership management, or Store creation. Approval copies the optional requested display name exactly, including null, and preserves the application snapshot.
 - Arcjet does not currently enforce rate limits or bot rules because policies are `DRY_RUN`. Evaluation errors fail open; absent configuration disables Arcjet.
 - Trusted ingress/client IP behavior and production live-policy tuning are not verified in this repository review.
+
+### Vendor Membership APIs
+
+- Only ACTIVE, email-verified Users can be added or reactivated. Invitations and global SELLER role assignment are not implemented.
+- OWNER manages all membership roles and states. MANAGER can manage STAFF only. STAFF can list names/roles and remove their own membership. All members are forbidden from changing their own role or suspending themselves.
+- ADMIN can list membership data, including membership-related emails, but cannot mutate. Member list email visibility is restricted for STAFF to their own address.
+- Vendor SUSPENDED/CLOSED status allows reads but blocks mutations. `/me/vendor-memberships` returns active memberships only.
+- A removed OWNER requires explicit `confirmOwnerRestore: true` for reactivation. Ownership transfer requires an active OWNER caller, another active eligible membership in the same Vendor, and an explicit former-owner role of MANAGER or STAFF.
+- Creator attribution is immutable and preserved on reactivation. The model has no actor-attributed history for later role/status changes; there is no event log.
+- Service mutations use the versioned Vendor guard before actor/target reads. The PostgreSQL deferred trigger remains authoritative. Retryable serialization/deadlock failures receive up to three transaction attempts; invariant/duplicate conflicts map to 409.
 
 ## Known technical debt and security follow-up
 
@@ -164,12 +176,11 @@ The seed script is designed to create CUSTOMER, SELLER, and ADMIN roles and perm
 
 1. Apply the reviewed migrations to development — complete 2026-12-11.
 2. Application submission and admin review — implemented; approval transitions state and creates Vendor plus initial OWNER membership atomically.
-3. Implement Vendor membership/profile operations and Store lifecycle operations.
-4. Add resource-scoped authorization using active VendorMembership; the SELLER role must not serve as ownership proof.
-5. The pinned disposable Vendor PostgreSQL suite passed 18 integrity tests; its temporary schema cleanup succeeded with RESTRICT-only drops.
-6. Add unit and route tests for application transitions, reviewer authorization, membership roles/statuses, Store slug normalization, and per-Vendor Store uniqueness.
+3. Vendor Membership APIs and resource-scoped membership authorization — implemented; Store lifecycle operations remain pending.
+4. The pinned disposable PostgreSQL harness has separate Vendor/Store integrity and production membership service modes.
+5. Store lifecycle, slug normalization endpoints, and per-Vendor Store authorization remain future work.
 
-Database schema deployment, application self-service, and admin review are implemented; membership management and Store runtime behavior remain pending.
+Database schema deployment, application self-service, admin review, and Vendor membership management are implemented; Store runtime behavior remains pending.
 
 ### Admin Vendor Approval real PostgreSQL verification — 2026-12-11
 
@@ -180,6 +191,16 @@ Database schema deployment, application self-service, and admin review are imple
 - The temporary marked schema was removed by the harness using verified RESTRICT-only drops. No CASCADE was used; `ppg` and `public` were not modified.
 - Verification after implementation: `npm run build`, `npm run lint`, `npx prisma validate`, `npm test` (**81/81 across 21 files**), Node syntax check for the harness, and `git diff --check` all passed. The prior 18-case Vendor/Store integrity suite was not rerun; its earlier result remains historical and separate from these seven approval tests.
 - The regular Vitest service and route tests continue to use mocked Prisma persistence; this new harness suite exercises the actual production service transaction against PostgreSQL. It does not boot the HTTP server or independently retest the global authorization guards.
+
+### Vendor Membership API implementation — 2026-12-12
+
+- Added `VendorMembershipsModule` with member listing, current-user active memberships, existing-user addition, role changes, suspension, reactivation, soft removal, and atomic ownership transfer. Reads and mutations use `VendorAuthorizationService`; all target membership queries include the route Vendor ID.
+- Mutations update `Vendor.membershipInvariantVersion` first in a Prisma transaction, then read actor and target state. The deferred database trigger remains the final active-OWNER check. Whole transactions retry up to three attempts only for serialization/deadlock errors.
+- Focused Vitest suite passed **28/28** across service and real-guard route integration specs. Persistence is mocked in these tests; the global JWT/session, role, permission, and ValidationPipe behavior is exercised at the HTTP boundary.
+- `npm run test:vendor-memberships-postgres` passed **18/18** cases against the fingerprint-pinned disposable target. It loaded the production service into a Nest testing module and used actual Prisma/PostgreSQL. Cases include final-owner self-removal, concurrent OWNER removal/demotion/suspension, role transfer and rollback, membership/creator preservation on reactivation, duplicate add, cross-Vendor isolation, user eligibility, Vendor lifecycle, concurrent add/reactivation, manager revocation ordering, and concurrent transfers.
+- Concurrency cases used separate Prisma pools and explicit barriers, and observed the guard lock wait in `pg_stat_activity`. The final run cleaned its temporary schema with RESTRICT-only drops. No development or production database was accessed; no Prisma schema or migration SQL changed.
+- Final verification passed: `npm test` (**109/109 across 24 files**), `npm run build`, `npm run lint`, `npx prisma validate`, harness syntax check, and `git diff --check`. A read-only harness preflight confirmed zero leftover schemas and a free advisory lock.
+- There is no actor-attributed membership event log and no invitation system. Store APIs remain out of scope.
 
 ## Later roadmap
 

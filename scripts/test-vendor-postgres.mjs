@@ -18,6 +18,7 @@ const connectionCheckOnly = process.argv.includes('--connection-check-only');
 const preflightInspectOnly = process.argv.includes('--preflight-inspect-only');
 const cleanupOnly = process.argv.includes('--cleanup-only');
 const adminApprovalOnly = process.argv.includes('--admin-approval-only');
+const membershipOnly = process.argv.includes('--membership-only');
 const explicitCleanupSchema = process.argv.find((arg) => arg.startsWith('--cleanup-schema='))?.slice('--cleanup-schema='.length);
 const recordedCleanupSchema = 'commercescale_vendor_test_4bebb0d259494b86b19566838c667723';
 const expectedUrlSha256 = '2e1c00999b4b3266ac5b2351b7e4cafc7fb610ff636ef22f50707492b9fefd6b';
@@ -36,6 +37,7 @@ const runId = randomUUID().replaceAll('-', '');
 const stopController = new AbortController();
 const activeTestClients = new Set();
 const activeAdminApprovalRuntimes = new Set();
+const activeVendorMembershipRuntimes = new Set();
 const destroyedClients = new WeakSet();
 
 let stopRequested = false;
@@ -418,8 +420,10 @@ async function runCase(name, operation) {
     const safeErrorMessages = new Set([
       'Timed out waiting for both approval transactions to block on the application row.',
       'Both approval connections were not visible under their run-specific application names.',
+      'Timed out waiting for the expected PostgreSQL lock state.',
     ]);
-    if (typeof error?.message === 'string' && safeErrorMessages.has(error.message)) {
+    if (typeof error?.message === 'string' && (safeErrorMessages.has(error.message)
+        || /^Expected HTTP \d{3}, received (?:HTTP \d{3}|no HTTP status)\.$/.test(error.message))) {
       safeFields.errorContext = error.message;
     }
     if (typeof error?.name === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,60}$/.test(error.name)) {
@@ -433,6 +437,16 @@ async function runCase(name, operation) {
     }
     if (typeof error?.meta?.table === 'string' && /^[A-Za-z0-9_ ."]{1,120}$/.test(error.meta.table)) {
       safeFields.table = error.meta.table;
+    }
+    if (typeof error?.meta?.code === 'string' && /^\d{5}$/.test(error.meta.code)) {
+      safeFields.sqlstate = error.meta.code;
+    }
+    if (typeof error?.getStatus === 'function' && Number.isInteger(error.getStatus())) {
+      safeFields.httpStatus = error.getStatus();
+    }
+    if (Array.isArray(error?.safeContext)) safeFields.lockObservation = error.safeContext;
+    if (['string', 'number', 'boolean'].includes(typeof error?.actual) && ['string', 'number', 'boolean'].includes(typeof error?.expected)) {
+      safeFields.assertionValues = { actual: error.actual, expected: error.expected };
     }
     console.error(`FAIL ${name} ${JSON.stringify(safeFields)}`);
   }
@@ -505,7 +519,24 @@ async function waitForBlockedQuery(label, queryFragment, expectedCount = 1) {
     if (result.rows[0]?.count >= expectedCount) return;
     await delay(20, undefined, { signal: stopController.signal });
   }
-  throw new Error('Timed out waiting for the expected PostgreSQL lock state.');
+  const diagnostic = await observer.query(
+    `SELECT regexp_replace(activity.application_name, '^cs-v-[a-f0-9]{32}-', '') AS label,
+            activity.wait_event_type, activity.wait_event, activity.state,
+            activity.query ILIKE $2 AS query_matches,
+            left(activity.query, 180) AS query_prefix,
+            cardinality(pg_blocking_pids(activity.pid)) AS blocker_count,
+            ARRAY(
+              SELECT regexp_replace(blocker.application_name, '^cs-v-[a-f0-9]{32}-', '')
+              FROM unnest(pg_blocking_pids(activity.pid)) AS blocker_pid(pid)
+              JOIN pg_stat_activity blocker ON blocker.pid = blocker_pid.pid
+            ) AS blockers
+     FROM pg_stat_activity activity
+     WHERE activity.application_name = $1`,
+    [expectedApplicationName, `%${queryFragment}%`],
+  );
+  const error = new Error('Timed out waiting for the expected PostgreSQL lock state.');
+  error.safeContext = diagnostic.rows;
+  throw error;
 }
 
 async function waitForBlockedByGuardUpdate(waiterLabel, blockerLabel) {
@@ -1080,6 +1111,499 @@ async function createAdminApprovalRuntime(databaseUrl, label) {
     await runtime.close().catch(() => undefined);
     throw error;
   }
+}
+
+async function createVendorMembershipRuntime(databaseUrl, label) {
+  await import('reflect-metadata');
+  const { tsImport } = await import('tsx/esm/api');
+  const [{ VendorMembershipsService }, { VendorAuthorizationService }, { PrismaService }, { PrismaClient }, { Test }, { PrismaPg }] = await Promise.all([
+    tsImport('../src/modules/vendor-memberships/vendor-memberships.service.ts', import.meta.url),
+    tsImport('../src/modules/vendor-memberships/vendor-authorization.service.ts', import.meta.url),
+    tsImport('../src/lib/database/prisma.service.js', import.meta.url),
+    tsImport('../src/generated/prisma/client.ts', import.meta.url),
+    import('@nestjs/testing'),
+    import('@prisma/adapter-pg'),
+  ]);
+  Reflect.defineMetadata('design:paramtypes', [PrismaService, VendorAuthorizationService], VendorMembershipsService);
+
+  const adapterPool = new Pool({
+    connectionString: databaseUrl,
+    max: 1,
+    application_name: applicationName(label),
+    options: `-c search_path=${schemaName}`,
+    connectionTimeoutMillis: 10_000,
+    query_timeout: 20_000,
+    statement_timeout: 20_000,
+    lock_timeout: 15_000,
+  });
+  const prisma = new PrismaClient({ adapter: new PrismaPg(adapterPool, { schema: schemaName }) });
+  let testingModule;
+  let closed = false;
+  const runtime = {
+    prisma,
+    async close() {
+      if (closed) return;
+      closed = true;
+      activeVendorMembershipRuntimes.delete(runtime);
+      await testingModule?.close();
+      await prisma.$disconnect();
+      await adapterPool.end();
+    },
+  };
+
+  try {
+    await prisma.$connect();
+    await prisma.$queryRawUnsafe('SELECT pg_backend_pid() AS pid');
+    const schemaProbe = await prisma.$queryRawUnsafe('SELECT current_schema() AS schema');
+    assert.equal(schemaProbe[0]?.schema, schemaName, 'Prisma connections must resolve names inside the exact temporary schema.');
+    const appNameProbe = await prisma.$queryRawUnsafe('SELECT current_setting($1) AS application_name', 'application_name');
+    assert.equal(appNameProbe[0]?.application_name, applicationName(label));
+    testingModule = await Test.createTestingModule({
+      providers: [
+        VendorMembershipsService,
+        VendorAuthorizationService,
+        { provide: PrismaService, useValue: prisma },
+      ],
+    }).compile();
+    runtime.service = testingModule.get(VendorMembershipsService);
+    assert.strictEqual(runtime.service.prisma, prisma, 'Nest must inject the isolated Prisma client into the production membership service.');
+    activeVendorMembershipRuntimes.add(runtime);
+    return runtime;
+  } catch (error) {
+    await runtime.close().catch(() => undefined);
+    throw error;
+  }
+}
+
+async function closeVendorMembershipRuntimes() {
+  for (const runtime of [...activeVendorMembershipRuntimes]) {
+    try {
+      await runtime.close();
+    } catch (error) {
+      failedCases += 1;
+      reportSafeError(error, 'Vendor membership client shutdown');
+    }
+  }
+}
+
+function serviceActor(id, roles = []) {
+  return { id, roles, sessionId: `membership-test-${id}` };
+}
+
+async function activeOwnerCount(client, vendorId) {
+  const result = await client.query(
+    `SELECT count(*)::int AS count FROM ${quoteIdentifier(schemaName)}."VendorMembership"
+     WHERE "vendorId" = $1 AND "role" = 'OWNER' AND "status" = 'ACTIVE'`,
+    [vendorId],
+  );
+  return result.rows[0].count;
+}
+
+async function expectHttpStatus(operation, expectedStatus) {
+  let failure;
+  try {
+    await operation;
+  } catch (error) {
+    failure = error;
+  }
+  assert.ok(failure, `Expected service to reject with HTTP ${expectedStatus}.`);
+  assert.equal(failure.getStatus?.(), expectedStatus, `Expected HTTP ${expectedStatus}, received ${failure.getStatus?.() ?? 'no HTTP status'}.`);
+  return failure;
+}
+
+async function installMembershipRoleFailureTrigger(client, membershipId, role) {
+  const suffix = runId.slice(0, 12);
+  const functionName = `membership_failure_${suffix}`;
+  const triggerName = `membership_failure_${suffix}`;
+  const qualifiedFunction = `${quoteIdentifier(schemaName)}.${quoteIdentifier(functionName)}`;
+  await client.query(
+    `CREATE FUNCTION ${qualifiedFunction}() RETURNS trigger LANGUAGE plpgsql AS $$
+     BEGIN
+       IF OLD."id" = ${quoteLiteral(membershipId)}::uuid AND NEW."role" = ${quoteLiteral(role)} THEN
+         RAISE EXCEPTION 'controlled membership transfer failure' USING ERRCODE = 'P0001';
+       END IF;
+       RETURN NEW;
+     END;
+     $$`,
+  );
+  try {
+    await client.query(
+      `CREATE TRIGGER ${quoteIdentifier(triggerName)} BEFORE UPDATE OF "role" ON ${quoteIdentifier(schemaName)}."VendorMembership"
+       FOR EACH ROW EXECUTE FUNCTION ${qualifiedFunction}()`,
+    );
+  } catch (error) {
+    await client.query(`DROP FUNCTION ${qualifiedFunction}() RESTRICT`).catch(() => undefined);
+    throw error;
+  }
+  return { functionName, triggerName };
+}
+
+async function dropMembershipFailureTrigger(client, names) {
+  await client.query(`DROP TRIGGER ${quoteIdentifier(names.triggerName)} ON ${quoteIdentifier(schemaName)}."VendorMembership" RESTRICT`);
+  await client.query(`DROP FUNCTION ${quoteIdentifier(schemaName)}.${quoteIdentifier(names.functionName)}() RESTRICT`);
+}
+
+async function runVendorMembershipTests(databaseUrl) {
+  await runCase('production membership service allows multiple active OWNER memberships', async () => {
+    const graph = await createCommittedVendorGraph({ ownerCount: 2 });
+    const client = await connectTestClient();
+    try {
+      assert.equal(await activeOwnerCount(client, graph.vendorId), 2);
+    } finally {
+      releaseTestClient(client);
+    }
+  });
+
+  for (const mutation of [
+    {
+      label: 'removal',
+      expectedStatus: 409,
+      run: (runtime, graph) => runtime.service.remove(graph.vendorId, graph.membershipIds[0], serviceActor(graph.applicantId)),
+    },
+    {
+      label: 'self-demotion',
+      expectedStatus: 403,
+      run: (runtime, graph) => runtime.service.changeRole(graph.vendorId, graph.membershipIds[0], serviceActor(graph.applicantId), { role: 'STAFF' }),
+    },
+    {
+      label: 'self-suspension',
+      expectedStatus: 403,
+      run: (runtime, graph) => runtime.service.suspend(graph.vendorId, graph.membershipIds[0], serviceActor(graph.applicantId)),
+    },
+  ]) {
+    const operationName = mutation.label.replace('self-', '');
+    await runCase(mutation.label === 'removal'
+      ? 'production membership service maps final OWNER self-removal to conflict'
+      : `production membership service blocks OWNER self-${operationName} by policy`, async () => {
+      const graph = await createCommittedVendorGraph();
+      const runtime = await createVendorMembershipRuntime(databaseUrl, `member-${mutation.label}`);
+      const client = await connectTestClient();
+      try {
+        await expectHttpStatus(mutation.run(runtime, graph), mutation.expectedStatus);
+        assert.equal(await activeOwnerCount(client, graph.vendorId), 1);
+      } finally {
+        await runtime.close();
+        releaseTestClient(client);
+      }
+    });
+  }
+
+  await runCase('production membership service serializes concurrent owner removals', async () => {
+    const graph = await createCommittedVendorGraph({ ownerCount: 2 });
+    const blocker = await connectTestClient('member-remove-blocker');
+    const first = await createVendorMembershipRuntime(databaseUrl, 'member-remove-a');
+    const second = await createVendorMembershipRuntime(databaseUrl, 'member-remove-b');
+    try {
+      await begin(blocker);
+      await bumpVendorGuard(blocker, graph.vendorId);
+      const barrier = makeBarrier(2);
+      const operations = [
+        Promise.resolve().then(async () => { await barrier(); return first.service.remove(graph.vendorId, graph.membershipIds[0], serviceActor(graph.userIds[0])); }),
+        Promise.resolve().then(async () => { await barrier(); return second.service.remove(graph.vendorId, graph.membershipIds[1], serviceActor(graph.userIds[1])); }),
+      ].map((promise) => promise.then((value) => ({ status: 'fulfilled', value }), (error) => ({ status: 'rejected', error })));
+      await waitForBlockedQuery('member-remove-a', 'membershipInvariantVersion');
+      await waitForBlockedQuery('member-remove-b', 'membershipInvariantVersion');
+      await commit(blocker);
+      const outcomes = await Promise.all(operations);
+      assert.equal(outcomes.filter((outcome) => outcome.status === 'fulfilled').length, 1);
+      assert.equal(outcomes.filter((outcome) => outcome.status === 'rejected').length, 1);
+      assert.equal(outcomes.find((outcome) => outcome.status === 'rejected').error.getStatus?.(), 409);
+      const client = await connectTestClient();
+      try { assert.equal(await activeOwnerCount(client, graph.vendorId), 1); }
+      finally { releaseTestClient(client); }
+    } finally {
+      await rollbackAndReleaseTestClient(blocker, 'Concurrent membership removal blocker cleanup');
+      await Promise.all([first.close(), second.close()]);
+    }
+  });
+
+  for (const action of ['demote', 'suspend']) {
+    await runCase(`production membership service serializes concurrent OWNER ${action}s`, async () => {
+      const graph = await createCommittedVendorGraph({ ownerCount: 2 });
+      const blocker = await connectTestClient(`member-${action}-blocker`);
+      const first = await createVendorMembershipRuntime(databaseUrl, `member-${action}-a`);
+      const second = await createVendorMembershipRuntime(databaseUrl, `member-${action}-b`);
+      const apply = action === 'demote'
+        ? (runtime, targetId, actorId) => runtime.service.changeRole(graph.vendorId, targetId, serviceActor(actorId), { role: 'STAFF' })
+        : (runtime, targetId, actorId) => runtime.service.suspend(graph.vendorId, targetId, serviceActor(actorId));
+      try {
+        await begin(blocker);
+        await bumpVendorGuard(blocker, graph.vendorId);
+        const barrier = makeBarrier(2);
+        const operations = [
+          Promise.resolve().then(async () => { await barrier(); return apply(first, graph.membershipIds[1], graph.userIds[0]); }),
+          Promise.resolve().then(async () => { await barrier(); return apply(second, graph.membershipIds[0], graph.userIds[1]); }),
+        ].map((promise) => promise.then((value) => ({ status: 'fulfilled', value }), (error) => ({ status: 'rejected', error })));
+        await waitForBlockedQuery(`member-${action}-a`, 'membershipInvariantVersion');
+        await waitForBlockedQuery(`member-${action}-b`, 'membershipInvariantVersion');
+        await commit(blocker);
+        const outcomes = await Promise.all(operations);
+        assert.equal(outcomes.filter((outcome) => outcome.status === 'fulfilled').length, 1);
+        assert.equal(outcomes.filter((outcome) => outcome.status === 'rejected').length, 1);
+        assert.equal(await activeOwnerCount(blocker, graph.vendorId), 1);
+      } finally {
+        await rollbackAndReleaseTestClient(blocker, `Concurrent OWNER ${action} blocker cleanup`);
+        await Promise.all([first.close(), second.close()]);
+      }
+    });
+  }
+
+  await runCase('production ownership transfer commits both role changes atomically', async () => {
+    const graph = await createCommittedVendorGraph({ ownerCount: 1, staffCount: 1 });
+    const runtime = await createVendorMembershipRuntime(databaseUrl, 'member-transfer-success');
+    const client = await connectTestClient();
+    try {
+      const result = await runtime.service.transferOwnership(graph.vendorId, graph.membershipIds[0], serviceActor(graph.applicantId), {
+        successorMembershipId: graph.membershipIds[1], previousOwnerRole: 'MANAGER',
+      });
+      assert.equal(result.previousOwner.role, 'MANAGER');
+      assert.equal(result.successor.role, 'OWNER');
+      assert.equal(await activeOwnerCount(client, graph.vendorId), 1);
+    } finally {
+      await runtime.close();
+      releaseTestClient(client);
+    }
+  });
+
+  await runCase('failed production ownership transfer rolls back both role changes', async () => {
+    const graph = await createCommittedVendorGraph({ ownerCount: 1, staffCount: 1 });
+    const runtime = await createVendorMembershipRuntime(databaseUrl, 'member-transfer-rollback');
+    const client = await connectTestClient();
+    let trigger;
+    try {
+      trigger = await installMembershipRoleFailureTrigger(client, graph.membershipIds[0], 'MANAGER');
+      await assert.rejects(runtime.service.transferOwnership(graph.vendorId, graph.membershipIds[0], serviceActor(graph.applicantId), {
+        successorMembershipId: graph.membershipIds[1], previousOwnerRole: 'MANAGER',
+      }));
+      const result = await client.query(
+        `SELECT "id", "role", "status" FROM ${quoteIdentifier(schemaName)}."VendorMembership"
+         WHERE "id" = ANY($1::uuid[])`,
+        [[graph.membershipIds[0], graph.membershipIds[1]]],
+      );
+      const byId = new Map(result.rows.map((row) => [row.id, row]));
+      assert.equal(byId.get(graph.membershipIds[0])?.role, 'OWNER');
+      assert.equal(byId.get(graph.membershipIds[1])?.role, 'STAFF');
+    } finally {
+      if (trigger) await dropMembershipFailureTrigger(client, trigger);
+      await runtime.close();
+      releaseTestClient(client);
+    }
+  });
+
+  await runCase('production reactivation reuses membership and preserves creator attribution', async () => {
+    const graph = await createCommittedVendorGraph({ ownerCount: 1, staffCount: 1 });
+    const runtime = await createVendorMembershipRuntime(databaseUrl, 'member-reactivation');
+    const client = await connectTestClient();
+    try {
+      const before = await client.query(`SELECT "id", "createdByUserId" FROM ${quoteIdentifier(schemaName)}."VendorMembership" WHERE "id" = $1`, [graph.membershipIds[1]]);
+      await client.query(`UPDATE ${quoteIdentifier(schemaName)}."VendorMembership" SET "status" = 'REMOVED' WHERE "id" = $1`, [graph.membershipIds[1]]);
+      await client.query('SET CONSTRAINTS ALL IMMEDIATE');
+      await client.query('SET CONSTRAINTS ALL DEFERRED');
+      const result = await runtime.service.reactivate(graph.vendorId, graph.membershipIds[1], serviceActor(graph.applicantId), {});
+      const after = await client.query(`SELECT "id", "createdByUserId", "role", "status" FROM ${quoteIdentifier(schemaName)}."VendorMembership" WHERE "id" = $1`, [graph.membershipIds[1]]);
+      assert.equal(result.id, graph.membershipIds[1]);
+      assert.equal(after.rows[0].id, before.rows[0].id);
+      assert.equal(after.rows[0].createdByUserId, before.rows[0].createdByUserId);
+      assert.equal(after.rows[0].role, 'STAFF');
+      assert.equal(after.rows[0].status, 'ACTIVE');
+    } finally {
+      await runtime.close();
+      releaseTestClient(client);
+    }
+  });
+
+  await runCase('removed OWNER restoration requires explicit OWNER confirmation', async () => {
+    const graph = await createCommittedVendorGraph({ ownerCount: 2 });
+    const runtime = await createVendorMembershipRuntime(databaseUrl, 'member-owner-reactivation');
+    const client = await connectTestClient();
+    try {
+      const formerOwnerId = graph.userIds[1];
+      await client.query(`UPDATE ${quoteIdentifier(schemaName)}."VendorMembership" SET "status" = 'REMOVED' WHERE "id" = $1`, [graph.membershipIds[1]]);
+      await client.query('SET CONSTRAINTS ALL IMMEDIATE');
+      await client.query('SET CONSTRAINTS ALL DEFERRED');
+      await expectHttpStatus(runtime.service.reactivate(graph.vendorId, graph.membershipIds[1], serviceActor(graph.applicantId), {}), 409);
+      await runtime.service.reactivate(graph.vendorId, graph.membershipIds[1], serviceActor(graph.applicantId), { confirmOwnerRestore: true });
+      const row = await client.query(`SELECT "role", "status" FROM ${quoteIdentifier(schemaName)}."VendorMembership" WHERE "id" = $1`, [graph.membershipIds[1]]);
+      assert.deepEqual(row.rows[0], { role: 'OWNER', status: 'ACTIVE' });
+      assert.ok(formerOwnerId);
+    } finally {
+      await runtime.close();
+      releaseTestClient(client);
+    }
+  });
+
+  await runCase('duplicate production membership addition returns conflict', async () => {
+    const graph = await createCommittedVendorGraph({ ownerCount: 1, staffCount: 1 });
+    const runtime = await createVendorMembershipRuntime(databaseUrl, 'member-duplicate-add');
+    try {
+      await expectHttpStatus(runtime.service.add(graph.vendorId, serviceActor(graph.applicantId), {
+        userId: graph.userIds[1], role: 'STAFF',
+      }), 409);
+    } finally { await runtime.close(); }
+  });
+
+  await runCase('cross-Vendor membership IDs return not found', async () => {
+    const firstGraph = await createCommittedVendorGraph({ ownerCount: 1 });
+    const secondGraph = await createCommittedVendorGraph({ ownerCount: 1 });
+    const runtime = await createVendorMembershipRuntime(databaseUrl, 'member-cross-vendor');
+    try {
+      await expectHttpStatus(runtime.service.suspend(firstGraph.vendorId, secondGraph.membershipIds[0], serviceActor(firstGraph.applicantId)), 404);
+    } finally { await runtime.close(); }
+  });
+
+  await runCase('inactive and unverified users cannot be added', async () => {
+    const graph = await createCommittedVendorGraph();
+    const client = await connectTestClient();
+    const runtime = await createVendorMembershipRuntime(databaseUrl, 'member-user-eligibility');
+    try {
+      const inactiveId = await createUser(client, 'membership-inactive');
+      const unverifiedId = await createUser(client, 'membership-unverified');
+      await client.query(`UPDATE ${quoteIdentifier(schemaName)}."User" SET "status" = 'SUSPENDED' WHERE "id" = $1`, [inactiveId]);
+      await client.query(`UPDATE ${quoteIdentifier(schemaName)}."User" SET "emailVerifiedAt" = NULL WHERE "id" = $1`, [unverifiedId]);
+      await expectHttpStatus(runtime.service.add(graph.vendorId, serviceActor(graph.applicantId), { userId: inactiveId, role: 'STAFF' }), 404);
+      await expectHttpStatus(runtime.service.add(graph.vendorId, serviceActor(graph.applicantId), { userId: unverifiedId, role: 'STAFF' }), 404);
+    } finally {
+      await runtime.close();
+      releaseTestClient(client);
+    }
+  });
+
+  await runCase('suspended and closed Vendors block production membership mutations', async () => {
+    const graph = await createCommittedVendorGraph();
+    const runtime = await createVendorMembershipRuntime(databaseUrl, 'member-vendor-lifecycle');
+    const client = await connectTestClient();
+    try {
+      for (const status of ['SUSPENDED', 'CLOSED']) {
+        await client.query(`UPDATE ${quoteIdentifier(schemaName)}."Vendor" SET "status" = $2 WHERE "id" = $1`, [graph.vendorId, status]);
+        await client.query('SET CONSTRAINTS ALL IMMEDIATE');
+        await client.query('SET CONSTRAINTS ALL DEFERRED');
+        const targetId = await createUser(client, `blocked-${status.toLowerCase()}`);
+        await expectHttpStatus(runtime.service.add(graph.vendorId, serviceActor(graph.applicantId), { userId: targetId, role: 'STAFF' }), 409);
+      }
+    } finally {
+      await runtime.close();
+      releaseTestClient(client);
+    }
+  });
+
+  await runCase('concurrent additions of the same user serialize and create one row', async () => {
+    const graph = await createCommittedVendorGraph({ ownerCount: 2 });
+    const blocker = await connectTestClient('member-add-blocker');
+    const first = await createVendorMembershipRuntime(databaseUrl, 'member-add-a');
+    const second = await createVendorMembershipRuntime(databaseUrl, 'member-add-b');
+    try {
+      const targetId = await createUser(blocker, 'concurrent-add-target');
+      await begin(blocker);
+      await bumpVendorGuard(blocker, graph.vendorId);
+      const barrier = makeBarrier(2);
+      const operations = [
+        Promise.resolve().then(async () => { await barrier(); return first.service.add(graph.vendorId, serviceActor(graph.userIds[0]), { userId: targetId, role: 'STAFF' }); }),
+        Promise.resolve().then(async () => { await barrier(); return second.service.add(graph.vendorId, serviceActor(graph.userIds[1]), { userId: targetId, role: 'STAFF' }); }),
+      ].map((promise) => promise.then((value) => ({ status: 'fulfilled', value }), (error) => ({ status: 'rejected', error })));
+      await waitForBlockedQuery('member-add-a', 'membershipInvariantVersion');
+      await waitForBlockedQuery('member-add-b', 'membershipInvariantVersion');
+      await commit(blocker);
+      const outcomes = await Promise.all(operations);
+      assert.equal(outcomes.filter((outcome) => outcome.status === 'fulfilled').length, 1);
+      assert.equal(outcomes.filter((outcome) => outcome.status === 'rejected').length, 1);
+      assert.equal(outcomes.find((outcome) => outcome.status === 'rejected').error.getStatus?.(), 409);
+      const count = await blocker.query(`SELECT count(*)::int AS count FROM ${quoteIdentifier(schemaName)}."VendorMembership" WHERE "vendorId" = $1 AND "userId" = $2`, [graph.vendorId, targetId]);
+      assert.equal(count.rows[0].count, 1);
+    } finally {
+      await rollbackAndReleaseTestClient(blocker, 'Concurrent membership add blocker cleanup');
+      await Promise.all([first.close(), second.close()]);
+    }
+  });
+
+  await runCase('concurrent reactivation of one membership yields one success', async () => {
+    const graph = await createCommittedVendorGraph({ ownerCount: 2, staffCount: 1 });
+    const blocker = await connectTestClient('member-reactivate-blocker');
+    const first = await createVendorMembershipRuntime(databaseUrl, 'member-reactivate-a');
+    const second = await createVendorMembershipRuntime(databaseUrl, 'member-reactivate-b');
+    try {
+      await blocker.query(`UPDATE ${quoteIdentifier(schemaName)}."VendorMembership" SET "status" = 'REMOVED' WHERE "id" = $1`, [graph.membershipIds[2]]);
+      await blocker.query('SET CONSTRAINTS ALL IMMEDIATE');
+      await blocker.query('SET CONSTRAINTS ALL DEFERRED');
+      await begin(blocker);
+      await bumpVendorGuard(blocker, graph.vendorId);
+      const barrier = makeBarrier(2);
+      const operations = [
+        Promise.resolve().then(async () => { await barrier(); return first.service.reactivate(graph.vendorId, graph.membershipIds[2], serviceActor(graph.userIds[0]), {}); }),
+        Promise.resolve().then(async () => { await barrier(); return second.service.reactivate(graph.vendorId, graph.membershipIds[2], serviceActor(graph.userIds[1]), {}); }),
+      ].map((promise) => promise.then((value) => ({ status: 'fulfilled', value }), (error) => ({ status: 'rejected', error })));
+      await waitForBlockedQuery('member-reactivate-a', 'membershipInvariantVersion');
+      await waitForBlockedQuery('member-reactivate-b', 'membershipInvariantVersion');
+      await commit(blocker);
+      const outcomes = await Promise.all(operations);
+      assert.equal(outcomes.filter((outcome) => outcome.status === 'fulfilled').length, 1);
+      assert.equal(outcomes.filter((outcome) => outcome.status === 'rejected').length, 1);
+      assert.equal(outcomes.find((outcome) => outcome.status === 'rejected').error.getStatus?.(), 409);
+    } finally {
+      await rollbackAndReleaseTestClient(blocker, 'Concurrent membership reactivation blocker cleanup');
+      await Promise.all([first.close(), second.close()]);
+    }
+  });
+
+  await runCase('manager revocation serializes before a concurrent membership mutation', async () => {
+    const graph = await createCommittedVendorGraph({ ownerCount: 1, staffCount: 1 });
+    const blocker = await connectTestClient('member-manager-blocker');
+    const revoker = await connectTestClient('member-manager-revoker');
+    const managerRuntime = await createVendorMembershipRuntime(databaseUrl, 'member-manager-action');
+    let revokeCommit;
+    let mutation;
+    try {
+      await begin(blocker);
+      const managerId = await createUser(blocker, 'concurrent-manager');
+      const targetId = await createUser(blocker, 'manager-add-target');
+      const managerMembershipId = await createMembership(blocker, graph.vendorId, managerId, 'MANAGER', 'ACTIVE', graph.applicantId);
+      await commit(blocker);
+
+      await begin(blocker);
+      await bumpVendorGuard(blocker, graph.vendorId);
+      await begin(revoker);
+      await revoker.query(`UPDATE ${quoteIdentifier(schemaName)}."VendorMembership" SET "status" = 'REMOVED' WHERE "id" = $1`, [managerMembershipId]);
+      revokeCommit = expectTransactionResult(commit(revoker));
+      await waitForBlockedByGuardUpdate('member-manager-revoker', 'member-manager-blocker');
+      mutation = expectHttpStatus(managerRuntime.service.add(graph.vendorId, serviceActor(managerId), { userId: targetId, role: 'STAFF' }), 403);
+      await waitForBlockedQuery('member-manager-action', 'membershipInvariantVersion');
+      await commit(blocker);
+      await revokeCommit;
+      await mutation;
+      const added = await blocker.query(`SELECT count(*)::int AS count FROM ${quoteIdentifier(schemaName)}."VendorMembership" WHERE "vendorId" = $1 AND "userId" = $2`, [graph.vendorId, targetId]);
+      assert.equal(added.rows[0].count, 0);
+    } finally {
+      if (mutation) await mutation.catch(() => undefined);
+      await rollbackAndReleaseTestClient(blocker, 'Manager revocation blocker cleanup');
+      await rollbackAndReleaseTestClient(revoker, 'Manager revocation transaction cleanup');
+      if (revokeCommit) await revokeCommit;
+      await managerRuntime.close();
+    }
+  });
+
+  await runCase('concurrent ownership transfers serialize and preserve active owners', async () => {
+    const graph = await createCommittedVendorGraph({ ownerCount: 2, staffCount: 2 });
+    const blocker = await connectTestClient('member-transfer-blocker');
+    const first = await createVendorMembershipRuntime(databaseUrl, 'member-xfer-a');
+    const second = await createVendorMembershipRuntime(databaseUrl, 'member-xfer-b');
+    try {
+      await begin(blocker);
+      await bumpVendorGuard(blocker, graph.vendorId);
+      const barrier = makeBarrier(2);
+      const operations = [
+        Promise.resolve().then(async () => { await barrier(); return first.service.transferOwnership(graph.vendorId, graph.membershipIds[0], serviceActor(graph.userIds[0]), { successorMembershipId: graph.membershipIds[2], previousOwnerRole: 'MANAGER' }); }),
+        Promise.resolve().then(async () => { await barrier(); return second.service.transferOwnership(graph.vendorId, graph.membershipIds[1], serviceActor(graph.userIds[1]), { successorMembershipId: graph.membershipIds[3], previousOwnerRole: 'MANAGER' }); }),
+      ].map((promise) => promise.then((value) => ({ status: 'fulfilled', value }), (error) => ({ status: 'rejected', error })));
+      await waitForBlockedQuery('member-xfer-a', 'membershipInvariantVersion');
+      await waitForBlockedQuery('member-xfer-b', 'membershipInvariantVersion');
+      await commit(blocker);
+      const outcomes = await Promise.all(operations);
+      assert.equal(outcomes.filter((outcome) => outcome.status === 'fulfilled').length, 2);
+      assert.equal(await activeOwnerCount(blocker, graph.vendorId), 2);
+    } finally {
+      await rollbackAndReleaseTestClient(blocker, 'Concurrent ownership transfer blocker cleanup');
+      await Promise.all([first.close(), second.close()]);
+    }
+  });
 }
 
 async function closeAdminApprovalRuntimes() {
@@ -2160,7 +2684,8 @@ async function main() {
     await observer.query('SELECT set_config($1, $2, false)', ['application_name', applicationName('observer')]);
     console.log('Pinned target accepted; isolated temporary schema initialized.');
     currentPhase = 'test execution';
-    if (adminApprovalOnly) await runAdminApprovalTests(databaseUrl);
+    if (membershipOnly) await runVendorMembershipTests(databaseUrl);
+    else if (adminApprovalOnly) await runAdminApprovalTests(databaseUrl);
     else await runTests();
   } catch (error) {
     failedCases += 1;
@@ -2171,6 +2696,7 @@ async function main() {
   } finally {
     currentPhase = 'cleanup';
     await closeAdminApprovalRuntimes();
+    await closeVendorMembershipRuntimes();
     await rollbackAndReleaseTestClients('Harness shutdown cleanup');
     observer?.release();
     if (admin && !destroyedClients.has(admin)) {
@@ -2213,12 +2739,14 @@ async function main() {
   }
 
   if (failedCases > 0) {
-    console.error(`${failedCases} Vendor PostgreSQL test case(s) failed.`);
+    console.error(`${failedCases} ${membershipOnly ? 'Vendor Membership' : 'Vendor'} PostgreSQL test case(s) failed.`);
     if (!stopRequested) process.exitCode = 1;
   } else if (!stopRequested) {
     console.log(adminApprovalOnly
       ? 'All Admin Vendor Application PostgreSQL approval tests passed.'
-      : 'All Vendor & Store PostgreSQL integrity tests passed.');
+      : membershipOnly
+        ? 'All Vendor Membership PostgreSQL service tests passed.'
+        : 'All Vendor & Store PostgreSQL integrity tests passed.');
   }
 }
 

@@ -173,6 +173,18 @@ This is an ADR-style record of decisions visible in the repository or supplied p
 - **Current status:** The pinned disposable harness has run; the reported Vendor suite passed 18 integrity tests and its temporary schema was cleaned with RESTRICT-only drops. The development database is a separately verified resource.
 - **Record type:** Safety design recorded during harness implementation; not a prior formal ADR.
 
+## ADR-020: Enforce Vendor membership policy from current database state
+
+- **Context:** Global roles do not prove access to a particular Vendor, and membership mutations must preserve the PostgreSQL active-OWNER invariant during concurrent operations.
+- **Decision:** Use a feature-scoped `VendorAuthorizationService` that reads the actor's membership from PostgreSQL. For every mutation, first update that Vendor's `membershipInvariantVersion` row inside the transaction, then evaluate actor and target state. Keep the deferred PostgreSQL trigger as the authoritative owner-count check.
+- **Authorization policy:** OWNER has full membership administration except generic self role/status changes; self-removal and final-owner safety follow the approved member rules. MANAGER can add/manage STAFF only and may self-remove. STAFF has read access, sees only their own email, and may self-remove. Global ADMIN has membership read-only access and cannot bypass Vendor-scoped mutation authorization. Global SELLER is not used as Vendor membership proof.
+- **Lifecycle:** Only ACTIVE, email-verified users may be added/reactivated. Addition conflicts if a membership already exists. Reactivation reuses the existing row and immutable creator. Reactivating a removed OWNER requires explicit confirmation. Vendor SUSPENDED/CLOSED states permit reads and block mutations. Ownership transfer promotes an active eligible successor and demotes the caller's OWNER row atomically.
+- **Alternatives:** Use global SELLER or ADMIN for mutations; authorize from JWT role claims; enforce owner count only with application-side prechecks; physically delete membership rows.
+- **Trade-offs:** Database reads and one guard-row update are required for each mutation, but concurrent authorization is linearized with membership changes and PostgreSQL remains the invariant backstop. Retry only complete transactions for serialization/deadlock failures, bounded to three attempts.
+- **Limitations:** `createdByUserId` records initial creator only. Later role/status changes have no actor-attributed event history. Invitations, Store APIs, and global permission/seed changes are excluded.
+- **Current status:** Implemented and tested. The focused Vitest suite passed 28/28. The production service passed 18/18 real PostgreSQL membership cases on the pinned disposable target; the generated temporary schema was removed with RESTRICT-only cleanup. No schema/migration SQL was changed.
+- **Record type:** Explicitly approved Phase 3 policy and implementation decision.
+
 ## Development migration deployment record — 2026-12-11
 
 - Prisma Console identified the selected development resource as the `commercescale` database in the `commercescale` project, separate from disposable test resources.

@@ -36,8 +36,9 @@ The installed Prisma CLI and Client were verified as 7.10.1 during Phase 2.1A sc
 | `PrismaModule` | Global Prisma service lifecycle and database client | Implemented |
 | `VendorApplicationsModule` | Authenticated application submission, applicant-scoped history, and detail reads | Implemented |
 | `AdminVendorApplicationsModule` | Permission-protected review queue, details, approval, and rejection | Implemented; Vendor creation is approval-transaction-only |
+| `VendorMembershipsModule` | Vendor-scoped member reads, membership mutations, and ownership transfer | Implemented; authorization reads current database membership state |
 
-`AppModule` imports Config, Prisma, Arcjet, Auth, Authorization, Health, VendorApplications, and AdminVendorApplications. Nest's sample `AppController` and `AppService` are still present. There are no Vendor membership-management, Store, Catalog, Order, or Payment application modules/controllers/services.
+`AppModule` imports Config, Prisma, Arcjet, Auth, Authorization, Health, VendorApplications, AdminVendorApplications, and VendorMemberships. Nest's sample `AppController` and `AppService` are still present. Store, Catalog, Order, and Payment runtime modules are not implemented.
 
 ### Vendor application self-service
 
@@ -70,6 +71,14 @@ Login issues a short-lived JWT access token with `sub` (user ID) and `sid` (sess
 Refresh rotation consumes each refresh token conditionally, creates a successor within the transaction, and revokes the session family when a consumed token is replayed. Logout revokes the current session family; logout-all revokes all active sessions for the user. Session creation, rotation, and logout-all coordinate on a transaction-scoped lock of the User row.
 
 RBAC uses explicit `UserRole` and `RolePermission` join models. Role checks allow any role listed by the route decorator; permission checks require every listed permission. Seeded names include `CUSTOMER`, `SELLER`, and `ADMIN`. A role establishes a user-level capability only. The schema now defines `VendorMembership` for resource-scoped membership, but no runtime guard or service uses it yet; `SELLER` still does not prove access to a particular Vendor or Store.
+
+### Vendor membership management
+
+`VendorMembershipsModule` exposes `GET /api/v1/vendors/:vendorId/members`, `GET /api/v1/me/vendor-memberships`, `POST /api/v1/vendors/:vendorId/members`, `PATCH /api/v1/vendors/:vendorId/members/:membershipId/role`, suspend/reactivate actions, soft removal with `DELETE`, and `POST /api/v1/vendors/:vendorId/members/:membershipId/transfer-ownership`. Both list routes use deterministic cursor pagination with a default limit of 20 and maximum of 50. The current-user route returns active memberships only.
+
+`VendorAuthorizationService` checks Vendor existence and reads the actor's membership for that Vendor from PostgreSQL. Global ADMIN has read-only oversight; ADMIN mutations are denied even if that user has a Vendor membership. OWNER can manage membership roles/statuses, subject to the active-owner invariant. MANAGER can add, suspend, reactivate, or remove STAFF, but cannot manage peers or owners. STAFF can list names/roles, see their own email, and remove only their own membership. OWNER and MANAGER can see member emails; ADMIN oversight can see membership-related emails. Global SELLER has no Vendor authorization meaning.
+
+Membership mutations open a default-isolation Prisma transaction, update the Vendor's `membershipInvariantVersion` row before reading actor/target authority, then re-evaluate current state. The existing deferred PostgreSQL trigger remains the final active-OWNER check. Serialization failures and deadlocks receive up to three full-transaction attempts; owner invariant and duplicate-add conflicts become HTTP 409. Ownership transfer promotes an eligible active successor and demotes the caller's active OWNER membership in the same transaction. Removed OWNER reactivation requires `confirmOwnerRestore: true`. Membership history is retained by status changes; there is no actor-attributed event log or invitation support.
 
 ### PostgreSQL and Prisma integration
 
@@ -110,8 +119,8 @@ The 2026-12-11 deployment preflight independently identified the `commercescale`
 ## Current limitations
 
 - Registration assigns only `CUSTOMER`; seller onboarding and seller role grant/revocation workflows do not exist.
-- Seeded seller and admin permission codes are not backed by Vendor/Store services or ownership checks.
-- Vendor application self-service and admin review are implemented. Vendor profiles beyond approval-created records, membership management, and Store services/APIs remain unimplemented; no resource-scoped runtime authorization uses `VendorMembership` yet.
+- Seeded seller permissions are not backed by Store services or Store ownership checks. Vendor membership APIs do not grant global SELLER roles.
+- Vendor application self-service, admin review, and Vendor membership APIs are implemented. Vendor profile editing and Store services/APIs remain unimplemented.
 - Application data fields are immutable after submission and terminal applications are immutable under migration triggers. Reviewer actions are stored on the application; there is no separate event-history table.
 - Applications capture an optional requested `displayName`; approval copies it to the Vendor's separate mutable display name as-is, including null. The application snapshot remains unchanged.
 - Reviewer ADMIN and `seller:approve` authorization is enforced in the application layer; the database User foreign key alone does not prove reviewer authorization.
@@ -120,11 +129,11 @@ The 2026-12-11 deployment preflight independently identified the `commercescale`
 - Arcjet rules are in `DRY_RUN`, and Arcjet fails open on evaluation errors.
 - Development migration status was verified after deployment on 2026-12-11; other environments remain unverified.
 - Existing e2e coverage is a Nest starter sample; marketplace behavior has no tests because it does not exist yet.
-- A separate Vendor/Store PostgreSQL integration harness is pinned to the disposable test resource and is outside the ordinary Vitest suite. Its latest reported run passed 18 integrity tests; the temporary schema was cleaned with `RESTRICT` only.
+- The separate PostgreSQL harness loads the production membership service in a marked temporary schema. Membership mode passed 18 cases and used RESTRICT-only cleanup; Vendor/Store SQL integrity remains a separate mode.
 
 ## Planned application behavior and future architecture
 
-The following separates approved persistence design from runtime behavior that still needs implementation.
+The following separates implemented behavior from remaining marketplace runtime work.
 
 ### Vendor and Store
 
@@ -135,7 +144,7 @@ Preserve the distinction between:
 - **Vendor**: the business entity participating in the marketplace.
 - **Store**: a storefront owned by a Vendor.
 
-The persistence design represents onboarding and review state with `VendorApplication`, reviewer, decision time, and rejection reason. Admin review and atomic approval with initial owner membership are implemented. `VendorMembership` connects Users to Vendors; `Store` references its Vendor. The schema enforces one Store per Vendor. Membership management, Store lifecycle, and resource-scoped authorization remain future work. The PostgreSQL suite passed its 18 integrity tests before the migrations were applied to development on 2026-12-11.
+The persistence design represents onboarding and review state with `VendorApplication`, reviewer, decision time, and rejection reason. Admin review, atomic approval with initial OWNER membership, Vendor membership management, and resource-scoped membership authorization are implemented. `Store` references its Vendor and the schema enforces one Store per Vendor. Store lifecycle and Store-level resource authorization remain future work. The pinned PostgreSQL harness has separate 18-case Vendor/Store integrity and 18-case production membership service modes.
 
 ### Order and Payment
 

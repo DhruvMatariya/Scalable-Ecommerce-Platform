@@ -2,7 +2,7 @@
 
 ## Purpose and scope
 
-CommerceScale is a multi-vendor marketplace backend. The intended product supports customer accounts and shopping alongside vendor onboarding, storefronts, orders, and payments. The repository contains the application foundation, health endpoint, authentication, authorization, security integration, Vendor Application self-service endpoints, and admin review. Vendor and Store persistence is in the Prisma schema and has been applied to the development database; Vendor membership management and Store application behavior are not implemented.
+CommerceScale is a multi-vendor marketplace backend. The intended product supports customer accounts and shopping alongside vendor onboarding, storefronts, orders, and payments. The repository contains the application foundation, health endpoint, authentication, authorization, security integration, Vendor Application self-service endpoints, admin review, and Vendor Membership APIs. Vendor and Store persistence is in the Prisma schema and has been applied to the development database; Store application behavior is not implemented.
 
 This document distinguishes the **implemented architecture** from the **planned architecture**. Statements about current code are based on the repository, especially `src/`, `prisma/schema.prisma`, migrations, tests, package configuration, and README. Test execution history is summarized separately in `IMPLEMENTATION_STATUS.md` and `ENGINEERING_JOURNAL.md`.
 
@@ -70,7 +70,7 @@ Login issues a short-lived JWT access token with `sub` (user ID) and `sid` (sess
 
 Refresh rotation consumes each refresh token conditionally, creates a successor within the transaction, and revokes the session family when a consumed token is replayed. Logout revokes the current session family; logout-all revokes all active sessions for the user. Session creation, rotation, and logout-all coordinate on a transaction-scoped lock of the User row.
 
-RBAC uses explicit `UserRole` and `RolePermission` join models. Role checks allow any role listed by the route decorator; permission checks require every listed permission. Seeded names include `CUSTOMER`, `SELLER`, and `ADMIN`. A role establishes a user-level capability only. The schema now defines `VendorMembership` for resource-scoped membership, but no runtime guard or service uses it yet; `SELLER` still does not prove access to a particular Vendor or Store.
+RBAC uses explicit `UserRole` and `RolePermission` join models. Role checks allow any role listed by the route decorator; permission checks require every listed permission. Seeded names include `CUSTOMER`, `SELLER`, and `ADMIN`. A role establishes a user-level capability only. Vendor Membership APIs use current database membership state for Vendor-scoped authorization: OWNER manages membership roles and states, MANAGER manages STAFF, and STAFF can read names and roles and remove their own membership. Global ADMIN has read-only membership oversight, while global SELLER is not proof of membership or access to any particular Vendor or Store.
 
 ### Vendor membership management
 

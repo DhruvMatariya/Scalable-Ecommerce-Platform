@@ -16,7 +16,10 @@ const ownerId = '22222222-2222-4222-8222-222222222222';
 const staffId = '33333333-3333-4333-8333-333333333333';
 const adminId = '44444444-4444-4444-8444-444444444444';
 const outsiderId = '55555555-5555-4555-8555-555555555555';
+const sellerOutsiderId = 'abababab-abab-4bab-8bab-111111111111';
 const managerId = 'abababab-abab-4bab-8bab-abababababab';
+const otherVendorId = '12121212-1212-4121-8121-121212121212';
+const otherVendorOwnerId = '13131313-1313-4131-8131-131313131313';
 const ownerMembershipId = '66666666-6666-4666-8666-666666666666';
 const staffMembershipId = '77777777-7777-4777-8777-777777777777';
 const newUserId = '88888888-8888-4888-8888-888888888888';
@@ -29,6 +32,7 @@ const identities: Record<string, { id: string; role: string }> = {
   'staff-session': { id: staffId, role: 'SELLER' },
   'admin-session': { id: adminId, role: 'ADMIN' },
   'outsider-session': { id: outsiderId, role: 'CUSTOMER' },
+  'seller-outsider-session': { id: sellerOutsiderId, role: 'SELLER' },
   'manager-session': { id: managerId, role: 'SELLER' },
 };
 
@@ -41,6 +45,10 @@ const members = [
     user: { id: outsiderId, email: 'former@example.test', firstName: 'Former', lastName: 'Member', status: 'ACTIVE', emailVerifiedAt: timestamp } },
   { id: managerMembershipId, vendorId, userId: managerId, role: 'MANAGER', status: 'ACTIVE', createdAt: timestamp, updatedAt: timestamp,
     user: { id: managerId, email: 'manager@example.test', firstName: 'Manager', lastName: 'Three', status: 'ACTIVE', emailVerifiedAt: timestamp } },
+  { id: '14141414-1414-4141-8141-141414141414', vendorId: otherVendorId, userId: sellerOutsiderId, role: 'OWNER', status: 'ACTIVE', createdAt: timestamp, updatedAt: timestamp,
+    user: { id: sellerOutsiderId, email: 'other-vendor-owner@example.test', firstName: 'Other', lastName: 'Vendor', status: 'ACTIVE', emailVerifiedAt: timestamp } },
+  { id: '15151515-1515-4151-8151-151515151515', vendorId: otherVendorId, userId: otherVendorOwnerId, role: 'STAFF', status: 'ACTIVE', createdAt: timestamp, updatedAt: timestamp,
+    user: { id: otherVendorOwnerId, email: 'private-other-vendor@example.test', firstName: 'Private', lastName: 'Member', status: 'ACTIVE', emailVerifiedAt: timestamp } },
 ];
 
 const prisma = {
@@ -59,12 +67,12 @@ const prisma = {
     }),
   },
   vendor: {
-    findUnique: vi.fn(async ({ where }: any) => where.id === vendorId ? { id: vendorId } : null),
+    findUnique: vi.fn(async ({ where }: any) => [vendorId, otherVendorId].includes(where.id) ? { id: where.id } : null),
   },
   user: {
     findUnique: vi.fn(async ({ where }: any) => {
       const member = members.find((row) => row.userId === where.id);
-      return where.id === newUserId || member
+      return where.id === newUserId || where.id === otherVendorOwnerId || member
         ? { id: where.id, status: 'ACTIVE', emailVerifiedAt: timestamp }
         : null;
     }),
@@ -108,7 +116,7 @@ const prisma = {
 @Module({ providers: [{ provide: PrismaService, useValue: prisma }], exports: [PrismaService] })
 class MockPrismaModule {}
 
-describe('Vendor membership read routes with real JWT/session guards', () => {
+describe('Vendor membership routes with real JWT/session guards', () => {
   let app: Awaited<ReturnType<typeof createTestApp>>;
   let tokens: Record<string, string>;
 
@@ -127,6 +135,21 @@ describe('Vendor membership read routes with real JWT/session guards', () => {
     await request(app.getHttpServer()).get(`/api/v1/vendors/${vendorId}/members`).expect(401);
     await request(app.getHttpServer()).get(`/api/v1/vendors/${vendorId}/members`)
       .set('Authorization', `Bearer ${tokens['outsider-session']}`).expect(403);
+  });
+
+  it('does not grant a SELLER access through membership in another Vendor', async () => {
+    prisma.vendorMembership.create.mockClear();
+
+    const readResponse = await request(app.getHttpServer()).get(`/api/v1/vendors/${vendorId}/members`)
+      .set('Authorization', `Bearer ${tokens['seller-outsider-session']}`).expect(403);
+    expect(JSON.stringify(readResponse.body)).not.toContain('private-other-vendor@example.test');
+    expect(JSON.stringify(readResponse.body)).not.toContain('Private');
+
+    await request(app.getHttpServer()).post(`/api/v1/vendors/${vendorId}/members`)
+      .set('Authorization', `Bearer ${tokens['seller-outsider-session']}`)
+      .send({ userId: newUserId, role: 'STAFF' })
+      .expect(403);
+    expect(prisma.vendorMembership.create).not.toHaveBeenCalled();
   });
 
   it('allows an active STAFF member to read names and roles but hides other member emails', async () => {
@@ -206,6 +229,23 @@ describe('Vendor membership read routes with real JWT/session guards', () => {
       data: { status: 'ACTIVE' },
     }));
     members.find((row) => row.id === removedMembershipId)!.role = 'STAFF';
+  });
+
+  it('denies MANAGER restoration of a removed OWNER despite explicit confirmation', async () => {
+    const removedOwner = members.find((row) => row.id === removedMembershipId)!;
+    removedOwner.role = 'OWNER';
+    removedOwner.status = 'REMOVED';
+    const before = { role: removedOwner.role, status: removedOwner.status };
+    prisma.vendorMembership.update.mockClear();
+
+    await request(app.getHttpServer()).post(`/api/v1/vendors/${vendorId}/members/${removedMembershipId}/reactivate`)
+      .set('Authorization', `Bearer ${tokens['manager-session']}`)
+      .send({ confirmOwnerRestore: true })
+      .expect(403);
+
+    expect(removedOwner).toMatchObject(before);
+    expect(prisma.vendorMembership.update).not.toHaveBeenCalled();
+    removedOwner.role = 'STAFF';
   });
 
   it('allows ADMIN read access but blocks membership mutations', async () => {
